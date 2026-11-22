@@ -21,7 +21,7 @@ import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:PiliPlus/grpc/dm.dart';
 import 'package:PiliPlus/grpc/bilibili/community/service/dm/v1.pb.dart'
-    show SubtitleType;
+    show DmSegMobileReply, SubtitleType;
 import 'package:PiliPlus/http/api.dart';
 import 'package:PiliPlus/http/init.dart';
 import 'package:PiliPlus/pages/scan/view.dart';
@@ -63,6 +63,7 @@ import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
 import 'package:PiliPlus/models_new/member/search_archive/data.dart';
 import 'package:PiliPlus/models_new/space/space_archive/data.dart';
 import 'package:PiliPlus/models_new/video/video_detail/data.dart';
+import 'package:PiliPlus/models_new/video/video_detail/section.dart';
 import 'package:PiliPlus/models/common/video/video_type.dart';
 import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/models_new/video/video_play_info/subtitle.dart'
@@ -87,6 +88,8 @@ import 'package:PiliPlus/pages/local/favs.dart';
 import 'package:PiliPlus/pages/local/feed.dart';
 import 'package:PiliPlus/pages/local/view.dart';
 import 'package:PiliPlus/pages/video/controller.dart';
+import 'package:PiliPlus/pages/video/download_panel/view.dart'
+    show seasonRecordOf;
 import 'package:PiliPlus/pages/video/introduction/local/controller.dart';
 import 'package:PiliPlus/pages/video/reply/widgets/reply_item_grpc.dart';
 import 'package:PiliPlus/pages/youtube/comments/yt_comment_pane.dart'
@@ -109,6 +112,7 @@ import 'package:PiliPlus/plugin/pl_player/utils/danmaku_options.dart';
 import 'package:PiliPlus/services/debug_overlay.dart';
 import 'package:PiliPlus/services/download/download_extras.dart';
 import 'package:PiliPlus/services/download/download_service.dart';
+import 'package:PiliPlus/services/download/download_sync.dart';
 import 'package:PiliPlus/services/download/download_transcripts.dart';
 import 'package:PiliPlus/services/download/preview_sheet.dart';
 import 'package:PiliPlus/pages/history/local.dart';
@@ -225,6 +229,7 @@ import 'package:PiliPlus/services/parallel_fetch.dart';
 
 part 'self_test_yt_download.dart';
 part 'self_test_yt_extras.dart';
+part 'self_test_download_sync.dart';
 
 /// Command-line self test (LibrePili), for scripted checks of a real build:
 ///
@@ -1188,6 +1193,17 @@ abstract final class SelfTest {
         await GStorage.setting.put(SettingBoxKey.dlSaveComments, false);
       }
       await scenario('downloadAll', () => _downloadAll(bvid, qn));
+    }
+    // 「同步弹幕和评论」 (feature-logs/download-sync design §8)
+    if (_arg(args, '--download-sync-probe') case final bvid?) {
+      await scenario('downloadSyncProbe', () => _DlSync.probe(bvid));
+    }
+    if (_arg(args, '--download-sync') case final bvid?) {
+      final qn = int.tryParse(_arg(args, '--qn') ?? '') ?? 16;
+      await scenario(
+        'downloadSync',
+        () => _DlSync.run(bvid, _arg(args, '--season'), qn),
+      );
     }
     if (_arg(args, '--download-queue') case final first?) {
       final i = args.indexOf('--download-queue');
