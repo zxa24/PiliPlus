@@ -12,9 +12,14 @@ import 'dart:isolate' show Isolate;
 import 'dart:math' as math;
 
 import 'package:PiliPlus/common/constants.dart';
+import 'package:PiliPlus/grpc/bilibili/community/service/dm/v1.pb.dart'
+    show DmSegMobileReply;
 import 'package:PiliPlus/grpc/dm.dart';
+import 'package:PiliPlus/grpc/grpc_req.dart';
+import 'package:PiliPlus/http/api.dart';
 import 'package:PiliPlus/http/download.dart';
 import 'package:PiliPlus/http/init.dart';
+import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/models/common/video/source_type.dart';
 import 'package:PiliPlus/models/common/video/video_quality.dart';
 import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
@@ -33,7 +38,9 @@ import 'package:PiliPlus/services/download/download_manager.dart';
 import 'package:PiliPlus/services/download/download_platform.dart';
 import 'package:PiliPlus/services/download/download_platform_yt.dart';
 import 'package:PiliPlus/services/download/download_progress.dart';
+import 'package:PiliPlus/services/download/download_sync.dart';
 import 'package:PiliPlus/services/download/download_transcripts.dart';
+import 'package:PiliPlus/utils/atomic_text_file.dart';
 import 'package:PiliPlus/utils/cache_manager.dart';
 import 'package:PiliPlus/utils/danmaku_utils.dart';
 import 'package:PiliPlus/utils/device_utils.dart';
@@ -46,6 +53,7 @@ import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:PiliPlus/utils/permission_handler.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
+import 'package:PiliPlus/utils/wbi_sign.dart';
 import 'package:collection/collection.dart' show IterableExtension;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -58,6 +66,7 @@ import 'package:path/path.dart' as path;
 import 'package:synchronized/synchronized.dart';
 
 part 'download_platform_bili.dart';
+part 'download_sync_run.dart';
 
 // ref https://github.com/10miaomiao/bilimiao2/blob/master/bilimiao-download/src/main/java/cn/a10miaomiao/bilimiao/download/DownloadService.kt
 
@@ -352,6 +361,8 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     _holdExtras = _startingInBackground;
     initDownloadList();
     SubtitleCache.onSaved = _keepTranscript;
+    // the other parts of a video, whose comments its extras may copy
+    DownloadExtras.siblingsOf = _siblingsOf;
     if (Platform.isAndroid) {
       WidgetsBinding.instance.addObserver(this);
       _keepAliveWorkers = [
@@ -361,9 +372,18 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     }
   }
 
+  /// The listed downloads of [entry]'s video but [entry] (its other parts).
+  Iterable<BiliDownloadEntryInfo> _siblingsOf(BiliDownloadEntryInfo entry) =>
+      downloadList.whereType<BiliDownloadEntryInfo>().where(
+        (e) => e.avid == entry.avid && e.key != entry.key,
+      );
+
   @override
   void onClose() {
     if (SubtitleCache.onSaved == _keepTranscript) SubtitleCache.onSaved = null;
+    if (DownloadExtras.siblingsOf == _siblingsOf) {
+      DownloadExtras.siblingsOf = null;
+    }
     transcripts.dispose();
     if (Platform.isAndroid) WidgetsBinding.instance.removeObserver(this);
     for (final worker in _keepAliveWorkers) {
@@ -713,12 +733,16 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   @visibleForTesting
   static Future<void> Function(Directory pageDir)? readDirectoryGateForTest;
 
+  /// [ugcSeason]: the 合集 the video is in, with its place there
+  /// (feature-logs/download-sync design §3.1); the extras' intro step
+  /// corrects it by the video's own answer.
   void downloadVideo(
     Part page,
     VideoDetailData? videoDetail,
     ugc.EpisodeItem? videoArc,
-    VideoQuality videoQuality,
-  ) {
+    VideoQuality videoQuality, {
+    UgcSeasonRecord? ugcSeason,
+  }) {
     _releaseExtras();
     final cid = page.cid!;
     if (downloadList.indexWhere(
@@ -776,6 +800,7 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
       ownerId: videoDetail?.owner?.mid ?? videoArc?.arc?.author?.mid,
       ownerName: videoDetail?.owner?.name ?? videoArc?.arc?.author?.name,
       pageData: pageData,
+      ugcSeason: ugcSeason,
     );
     _createDownload(entry);
   }
@@ -1124,46 +1149,18 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
         if (!isUpdate) {
           _updateCurStatus(DownloadStatus.getDanmaku);
         }
-        // unknown duration: at least the first segment
-        final seg = math.max(
-          (entry.totalTimeMilli / DmUtils.segLength).ceil(),
-          1,
+        final danmaku = await _fetchDanmaku(
+          entry,
+          reported: isUpdate
+              ? null
+              : (round, rounds) {
+                  entry.progress.danmaku(round, rounds);
+                  curDownload.refresh();
+                },
         );
-
-        // the first segment alone, then the rest a few at a time
-        final rounds = 1 + ((seg - 1) / _maxDanmakuConcurrency).ceil();
-        var round = 0;
-        void reported() {
-          if (isUpdate) return;
-          entry.progress.danmaku(round, rounds);
-          curDownload.refresh();
-        }
-
-        reported();
-        final danmaku = (await DmGrpc.dmSegMobile(
-          cid: cid,
-          segmentIndex: 1,
-        )).data;
-        round++;
-        reported();
-        for (var start = 2; start <= seg; start += _maxDanmakuConcurrency) {
-          final end = start + _maxDanmakuConcurrency - 1;
-          final responses = await Future.wait([
-            for (var index = start; index <= seg && index <= end; index++)
-              DmGrpc.dmSegMobile(cid: cid, segmentIndex: index),
-          ]);
-          for (final response in responses) {
-            danmaku.elems.addAll(response.data.elems);
-          }
-          responses.clear();
-          round++;
-          reported();
-        }
-        // through `.tmp` + rename: "更新弹幕" rewrites it under a playing
-        // (or later killed) app, and a torn file would lose the old danmaku
-        final tmp = File('${danmakuFile.path}.tmp');
-        await tmp.writeAsBytes(danmaku.writeToBuffer(), flush: true);
-        await tmp.rename(danmakuFile.path);
+        // whole or not at all: a sync rewrites it under a playing (or later
+        // killed) app, and a torn file would lose the old danmaku
+        await writeBytesAtomic(danmakuFile, danmaku.writeToBuffer());
 
         return true;
       } catch (e) {
@@ -1177,6 +1174,79 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     }
     return true;
   }
+
+  /// All of [entry]'s danmaku segments: the first alone, then the rest a
+  /// few at a time; [reported] is told each round. A segment that fails
+  /// throws ([stopAtWall], a sync's: a wall as [SyncWall]).
+  Future<DmSegMobileReply> _fetchDanmaku(
+    BiliDownloadEntryInfo entry, {
+    void Function(int round, int rounds)? reported,
+    bool stopAtWall = false,
+  }) async {
+    final cid = entry.cid;
+    // unknown duration: at least the first segment
+    final seg = math.max((entry.totalTimeMilli / DmUtils.segLength).ceil(), 1);
+    final rounds = 1 + ((seg - 1) / _maxDanmakuConcurrency).ceil();
+    var round = 0;
+    reported?.call(round, rounds);
+    DmSegMobileReply data(LoadingState<DmSegMobileReply> res) {
+      if (stopAtWall) SyncWall.check(res);
+      return res.data;
+    }
+
+    final danmaku = data(await DmGrpc.dmSegMobile(cid: cid, segmentIndex: 1));
+    round++;
+    reported?.call(round, rounds);
+    for (var start = 2; start <= seg; start += _maxDanmakuConcurrency) {
+      final end = start + _maxDanmakuConcurrency - 1;
+      final responses = await Future.wait([
+        for (var index = start; index <= seg && index <= end; index++)
+          DmGrpc.dmSegMobile(cid: cid, segmentIndex: index),
+      ]);
+      for (final response in responses) {
+        danmaku.elems.addAll(data(response).elems);
+      }
+      responses.clear();
+      round++;
+      reported?.call(round, rounds);
+    }
+    return danmaku;
+  }
+
+  /// The action's name in the menus and the toolbar's tooltip (user
+  /// 2026-11-22 D1; the toolbar shows [syncShortLabel]).
+  static const syncLabel = '同步弹幕和评论';
+  static const syncShortLabel = '同步';
+
+  /// Where the syncs stand (feature-logs/download-sync design §6, D3).
+  final syncState = Rx<SyncState>(SyncState());
+
+  /// Deleted while a sync runs: nothing more written for them.
+  final _syncCancelled = <DownloadKey>{};
+
+  /// The video a sync is doing now, and its job.
+  DownloadKey? _syncCurrentKey;
+  Future<void>? _syncCurrentJob;
+
+  /// 「同步弹幕和评论」 of [entries] (design §6): bilibili's complete ones
+  /// listed, one after another after what the extras' chain holds; the
+  /// returned future is the end of the run.
+  Future<void> syncEntries(Iterable<DownloadEntry> entries) {
+    _releaseExtras();
+    return _sync(entries);
+  }
+
+  /// What a sync asks bilibili for, as it does it (the self-test counts
+  /// its requests around it).
+  SyncNetwork get syncNetwork => _BiliSyncNetwork(this);
+
+  /// Tests and the self-test only: in place of what a sync asks bilibili
+  /// for.
+  static SyncNetwork? syncNetworkForTest;
+
+  /// Tests only: the sync's pauses (between videos, between requests).
+  @visibleForTesting
+  static ({Duration between, Duration requests})? syncPausesForTest;
 
   /// A start, in the platform's steps (stage-2 plan §2.3). [gen] is
   /// checked after each step that awaits: a pause, a delete or another
@@ -1794,6 +1864,13 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   /// Stops the extras export of a deleted entry; a running one is awaited so
   /// it cannot write into (or recreate) a folder that is being removed.
   Future<void> _cancelExtras(DownloadKey key) async {
+    // a sync: not done for it any more, and the one of it running is
+    // awaited (as an extras job is, below)
+    if (!syncState.value.idle) {
+      _syncCancelled.add(key);
+      if (syncState.value.queued.remove(key)) syncState.refresh();
+      if (_syncCurrentKey == key) await _syncCurrentJob;
+    }
     _commentTimers.remove(key)?.cancel();
     await transcripts.forget(key);
     extrasQueue.removeWhere((e) => e.key == key);
@@ -2217,6 +2294,42 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     if (refresh) {
       flagNotifier.refresh();
     }
+  }
+
+  /// LibrePili: deletes one group of the list ([entries], which can span
+  /// several page folders: a 合集, feature-logs/download-sync design §1.2).
+  /// A page folder that holds nothing listed but [entries] goes whole, as
+  /// [deletePage] removes it; one that also holds a listed entry outside
+  /// them keeps that one ([entries] there are deleted one by one).
+  Future<void> deleteGroup(
+    List<DownloadEntry> entries, {
+    bool refresh = true,
+    bool deleteExported = false,
+  }) async {
+    final keys = {for (final e in entries) e.key};
+    final folders = {for (final e in entries) e.pageDirPath};
+    for (final folder in folders) {
+      final shared = downloadList.any(
+        (e) => e.pageDirPath == folder && !keys.contains(e.key),
+      );
+      if (!shared) {
+        await deletePage(
+          pageDirPath: folder,
+          refresh: false,
+          deleteExported: deleteExported,
+        );
+        continue;
+      }
+      for (final entry in [...entries.where((e) => e.pageDirPath == folder)]) {
+        await deleteDownload(
+          entry: entry,
+          removeList: true,
+          refresh: false,
+          deleteExported: deleteExported,
+        );
+      }
+    }
+    if (refresh) flagNotifier.refresh();
   }
 
   Future<void> cancelDownload({

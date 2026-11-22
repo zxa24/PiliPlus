@@ -69,8 +69,8 @@ final class _BiliPlatform implements DownloadPlatform {
     }
   }
 
-  /// The danmaku: the service's [DownloadService.downloadDanmaku], also
-  /// 「更新弹幕」's, which reports its own status and progress.
+  /// The danmaku: the service's [DownloadService.downloadDanmaku], which
+  /// reports its own status and progress.
   @override
   Future<void> prepare(DownloadEntry entry, DownloadReport report) =>
       _service.downloadDanmaku(entry: entry as BiliDownloadEntryInfo);
@@ -326,43 +326,21 @@ final class _BiliPlatform implements DownloadPlatform {
     );
   }
 
+  /// 「同步弹幕和评论」 (feature-logs/download-sync design §1.1 4A): the
+  /// service reports how it went.
   @override
   List<DownloadMenuItem> menu(DownloadEntry entry) => [
-    (
-      label: '更新弹幕',
-      onTap: () async {
-        final res = await _service.downloadDanmaku(
-          entry: entry as BiliDownloadEntryInfo,
-          isUpdate: true,
-        );
-        if (res) {
-          SmartDialog.showToast('更新成功');
-        } else {
-          SmartDialog.showToast('更新失败');
-        }
-      },
-    ),
+    (label: DownloadService.syncLabel, onTap: () => _service.syncEntries([entry])),
   ];
 
+  /// The same for the group's entries, in its order, one after another.
   @override
   List<DownloadMenuItem> groupMenu(List<DownloadEntry> entries) => [
     (
-      label: '更新弹幕',
-      onTap: () async {
-        final res = await Future.wait(
-          entries.map(
-            (e) => _service.downloadDanmaku(
-              entry: e as BiliDownloadEntryInfo,
-              isUpdate: true,
-            ),
-          ),
-        );
-        if (res.every((e) => e)) {
-          SmartDialog.showToast('更新成功');
-        } else {
-          SmartDialog.showToast('更新失败');
-        }
-      },
+      label: DownloadService.syncLabel,
+      onTap: () => _service.syncEntries(
+        [...entries]..sort((a, b) => a.sortKey.compareTo(b.sortKey)),
+      ),
     ),
   ];
 

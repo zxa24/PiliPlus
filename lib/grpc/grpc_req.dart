@@ -52,6 +52,12 @@ abstract final class GrpcReq {
     }
   }
 
+  /// LibrePili: the HTTP status of a request that failed with one (a 412
+  /// risk-control wall, feature-logs/download-sync design §6), as the
+  /// error's code; none for a request that got no answer (-1) or an OK one.
+  static int? httpErrorCode(int? status) =>
+      status != null && status >= 400 ? status : null;
+
   static Future<LoadingState<T>> request<T extends GeneratedMessage>(
     String url,
     GeneratedMessage request,
@@ -65,7 +71,7 @@ abstract final class GrpcReq {
     );
 
     if (response.data case final Map map) {
-      return Error(map['message']);
+      return Error(map['message'], code: httpErrorCode(response.statusCode));
     }
 
     if (response.headers.value('Grpc-Status') == '0') {

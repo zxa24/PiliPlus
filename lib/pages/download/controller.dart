@@ -1,11 +1,11 @@
 import 'dart:async';
 
+import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
 import 'package:PiliPlus/models_new/download/download_info.dart';
 import 'package:PiliPlus/pages/common/multi_select/base.dart'
     show BaseMultiSelectMixin;
 import 'package:PiliPlus/pages/download/delete_dialog.dart';
 import 'package:PiliPlus/services/download/download_service.dart';
-import 'package:collection/collection.dart';
 import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
 
@@ -42,35 +42,13 @@ class DownloadPageController extends GetxController
       enableMultiSelect.value = false;
       return;
     }
-    final list = <DownloadPageInfo>[];
-    for (final entry in _downloadService.downloadList) {
+    final list = buildDownloadPages(
       // listed as downloading until its comments etc. are saved
-      if (_downloadService.isSavingExtras(entry)) continue;
-      final pageId = entry.groupId;
-      final page = list.firstWhereOrNull((e) => e.pageId == pageId);
-      if (page != null) {
-        final aSortKey = entry.sortKey;
-        final bSortKey = page.sortKey;
-        if (aSortKey < bSortKey) {
-          page
-            ..cover = entry.cover
-            ..sortKey = aSortKey;
-        }
-        page.entries.add(entry);
-      } else {
-        list.add(
-          DownloadPageInfo(
-            pageId: pageId,
-            dirPath: entry.pageDirPath,
-            title: entry.groupTitle,
-            cover: entry.cover,
-            sortKey: entry.sortKey,
-            seasonType: _downloadService.platformOf(entry).groupBadge(entry),
-            entries: [entry],
-          ),
-        );
-      }
-    }
+      _downloadService.downloadList.where(
+        (e) => !_downloadService.isSavingExtras(e),
+      ),
+      badge: (e) => _downloadService.platformOf(e).groupBadge(e),
+    );
     if (enableMultiSelect.value) {
       // the items are rebuilt here: carry the selection over by pageId, so
       // the count keeps matching the ticks
@@ -110,8 +88,8 @@ class DownloadPageController extends GetxController
       await _downloadService
           .platformOf(page.entries.first)
           .onDeleted(page.entries);
-      await _downloadService.deletePage(
-        pageDirPath: page.dirPath,
+      await _downloadService.deleteGroup(
+        page.entries,
         refresh: false,
         deleteExported: deleteExported,
       );
@@ -123,4 +101,62 @@ class DownloadPageController extends GetxController
     }
     SmartDialog.dismiss();
   }
+}
+
+/// LibrePili: the list's groups of [entries] (feature-logs/download-sync
+/// design §3.1): one per [DownloadEntry.groupId] — a video's parts, a
+/// bangumi season, a 合集's episodes over their several folders — in the
+/// order of [entries]; each group's cover is its first entry's (by
+/// [DownloadEntry.sortKey]). [badge]: the group's season badge.
+///
+/// The parts of one video are in one 合集: a part without the record (one
+/// downloaded before it was kept) takes a sibling's, in memory (its record
+/// on disk gets it with its next save), so it neither shows apart nor is
+/// deleted with a group it is not listed in.
+List<DownloadPageInfo> buildDownloadPages(
+  Iterable<DownloadEntry> entries, {
+  required int? Function(DownloadEntry entry) badge,
+}) {
+  final seasonOf = <int, UgcSeasonRecord>{
+    for (final e in entries)
+      if (e case BiliDownloadEntryInfo(
+        ep: null,
+        :final avid,
+        ugcSeason: final season?,
+      ))
+        avid: season,
+  };
+  final list = <DownloadPageInfo>[];
+  final byId = <String, DownloadPageInfo>{};
+  for (final entry in entries) {
+    if (entry case final BiliDownloadEntryInfo e
+        when e.ep == null && e.ugcSeason == null) {
+      e.ugcSeason = seasonOf[e.avid];
+    }
+    final pageId = entry.groupId;
+    final page = byId[pageId];
+    if (page != null) {
+      final sortKey = entry.sortKey;
+      if (sortKey < page.sortKey) {
+        page
+          ..cover = entry.cover
+          ..sortKey = sortKey;
+      }
+      page.entries.add(entry);
+      page.dirPaths.add(entry.pageDirPath);
+    } else {
+      final created = DownloadPageInfo(
+        pageId: pageId,
+        dirPaths: {entry.pageDirPath},
+        title: entry.groupTitle,
+        cover: entry.cover,
+        sortKey: entry.sortKey,
+        seasonType: badge(entry),
+        entries: [entry],
+      );
+      byId[pageId] = created;
+      list.add(created);
+    }
+  }
+  return list;
 }

@@ -224,7 +224,7 @@ void main() {
             find.descendant(of: menu, matching: find.byType(Text)),
           )
           .map((t) => t.data),
-      ['删除', '更新弹幕'],
+      ['删除', '同步弹幕和评论'],
     );
   });
 

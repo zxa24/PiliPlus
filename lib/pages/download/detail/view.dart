@@ -5,7 +5,7 @@ import 'package:PiliPlus/common/widgets/flutter/pop_scope.dart';
 import 'package:PiliPlus/common/widgets/loading_widget/http_error.dart';
 import 'package:PiliPlus/common/widgets/scaffold/simple_scaffold.dart';
 import 'package:PiliPlus/common/widgets/view_sliver_safe_area.dart';
-import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
+import 'package:PiliPlus/models_new/download/download_entry.dart';
 import 'package:PiliPlus/pages/common/multi_select/base.dart'
     show BaseMultiSelectMixin;
 import 'package:PiliPlus/pages/download/controller.dart';
@@ -98,35 +98,26 @@ class _DownloadDetailPageState extends State<DownloadDetailPage>
           appBar: MultiSelectAppBarWidget(
             ctr: this,
             actions: [
-              DanmakuUpdateAction(
+SyncAction(
                 ctr: this,
                 checked: () => allChecked,
-                child: TextButton(
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  onPressed: () async {
-                    // bilibili's own
-                    final futures = allChecked
-                        .whereType<BiliDownloadEntryInfo>()
-                        .map(
-                          (e) => _downloadService.downloadDanmaku(
-                            entry: e,
-                            isUpdate: true,
-                          ),
-                        )
-                        .toList();
-                    handleSelect();
-                    final res = await Future.wait(futures);
-                    if (res.every((e) => e)) {
-                      SmartDialog.showToast('更新成功');
-                    } else {
-                      SmartDialog.showToast('更新失败');
-                    }
-                  },
-                  child: Text(
-                    '更新',
-                    style: TextStyle(color: colorScheme.onSurface),
+                child: Tooltip(
+                  message: DownloadService.syncLabel,
+                  child: TextButton(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: () {
+                      final entries = allChecked.toList()..sort(
+                        (a, b) => a.sortKey.compareTo(b.sortKey),
+                      );
+                      handleSelect();
+                      _downloadService.syncEntries(entries);
+                    },
+                    child: Text(
+                      DownloadService.syncShortLabel,
+                      style: TextStyle(color: colorScheme.onSurface),
+                    ),
                   ),
                 ),
               ),

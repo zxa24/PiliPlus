@@ -13,6 +13,7 @@ import 'package:PiliPlus/pages/download/delete_dialog.dart';
 import 'package:PiliPlus/pages/download/downloading/view.dart';
 import 'package:PiliPlus/services/download/download_platform.dart';
 import 'package:PiliPlus/services/download/download_service.dart';
+import 'package:PiliPlus/services/download/download_sync.dart';
 import 'package:PiliPlus/services/download/download_transcripts.dart';
 import 'package:PiliPlus/utils/cache_manager.dart';
 import 'package:PiliPlus/utils/duration_utils.dart';
@@ -312,6 +313,19 @@ class DetailItem extends StatelessWidget {
                       ],
                     ),
                     if (entry.isCompleted && !savingExtras) ...[
+                      // LibrePili: its sync (「同步弹幕和评论」, user
+                      // 2026-11-22 D3): the entry stays listed, with a bar
+                      Positioned(
+                        left: 0,
+                        right: 0,
+                        bottom: 22,
+                        child: Obx(
+                          () => syncBar(
+                            theme,
+                            downloadService.syncState.value,
+                          ),
+                        ),
+                      ),
                       Positioned(
                         left: 0,
                         bottom: 0,
@@ -402,6 +416,36 @@ class DetailItem extends StatelessWidget {
   /// In place of [SmartDialog.showToast].
   @visibleForTesting
   static void Function(String msg)? toastForTest;
+
+  /// While [entry] is in a sync: what it is at (waiting, or the step being
+  /// done) over a bar that runs while it is the one being done.
+  Widget syncBar(ThemeData theme, SyncState sync) {
+    if (!sync.pending(entry.key)) return const SizedBox.shrink();
+    final current = sync.current == entry.key;
+    final color = current
+        ? theme.colorScheme.primary
+        : theme.colorScheme.outline;
+    return Column(
+      spacing: 4,
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          current ? '同步中${sync.step == null ? '' : '：${sync.step}'}' : '等待同步',
+          style: TextStyle(fontSize: 12, height: 1, color: color),
+        ),
+        LinearProgressIndicator(
+          // ignore: deprecated_member_use
+          year2023: true,
+          minHeight: 2.5,
+          borderRadius: Style.mdRadius,
+          color: color,
+          backgroundColor: theme.highlightColor,
+          value: current ? null : 0,
+        ),
+      ],
+    );
+  }
 
   /// [action] as a text button (none: nothing): it changes the entry and
   /// has it saved and started again; not saved, the entry stays as it was

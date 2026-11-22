@@ -52,6 +52,13 @@ class BiliDownloadEntryInfo extends DownloadEntry {
   final SourceInfo? source;
   EpInfo? ep;
 
+  /// LibrePili: the 合集 (ugc season) this video is an episode of, with its
+  /// place there (feature-logs/download-sync design §3.1); null for a video
+  /// outside one and for downloads made before it was recorded (a sync
+  /// fills it in). Under a key of its own: `season_id` is the bangumi
+  /// season's, to this app and to the other clients that read the record.
+  UgcSeasonRecord? ugcSeason;
+
   /// Absolute path of the merged single-file video (audio + video), set once
   /// the downloaded DASH streams have been remuxed. Null for legacy entries
   /// that still play from the separate `.m4s` files.
@@ -104,14 +111,33 @@ class BiliDownloadEntryInfo extends DownloadEntry {
 
   String get pageId => seasonId ?? avid.toString();
 
+  /// One 合集's episodes are one group (design §3.1): `ugcs_<id>` can be
+  /// neither a bangumi season (`seasonId`, a number) nor a video (its avid,
+  /// a number) nor a YouTube video (`yt_<id>`).
   @override
-  String get groupId => pageId;
+  String get groupId => switch (ugcSeason) {
+    final season? when ep == null => UgcSeasonRecord.groupIdOf(season.id),
+    _ => pageId,
+  };
 
   @override
-  String get groupTitle => title;
+  String get groupTitle => switch (ugcSeason) {
+    final season? when ep == null && season.title.isNotEmpty => season.title,
+    _ => title,
+  };
 
+  /// In a 合集: its order, then the part.
   @override
-  int get sortKey => ep?.sortIndex ?? pageData!.page;
+  int get sortKey {
+    final page = pageData?.page ?? 0;
+    return switch (ugcSeason) {
+      final season? when ep == null => UgcSeasonRecord.sortKeyOf(
+        season.order,
+        page,
+      ),
+      _ => ep?.sortIndex ?? pageData!.page,
+    };
+  }
 
   /// The quality downloaded (not the one asked for).
   @override
@@ -234,6 +260,7 @@ class BiliDownloadEntryInfo extends DownloadEntry {
     this.mergedParts,
     this.extrasPending = false,
     this.transcriptPending = false,
+    this.ugcSeason,
   });
 
   factory BiliDownloadEntryInfo.fromJson(
@@ -277,6 +304,7 @@ class BiliDownloadEntryInfo extends DownloadEntry {
     mergedParts: (json['merged_parts'] as List?)?.whereType<String>().toList(),
     extrasPending: json['extras_pending'] as bool? ?? false,
     transcriptPending: json['transcript_pending'] as bool? ?? false,
+    ugcSeason: UgcSeasonRecord.tryParse(json[UgcSeasonRecord.jsonKey]),
   );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -311,7 +339,107 @@ class BiliDownloadEntryInfo extends DownloadEntry {
     'merged_parts': ?mergedParts,
     if (extrasPending) 'extras_pending': true,
     if (transcriptPending) 'transcript_pending': true,
+    UgcSeasonRecord.jsonKey: ?ugcSeason?.toJson(),
   };
+}
+
+/// LibrePili: a video's 合集 and its place there (feature-logs/download-sync
+/// design §3.1), as `entry.json` keeps it under [jsonKey].
+class UgcSeasonRecord {
+  const UgcSeasonRecord({
+    required this.id,
+    required this.title,
+    this.sectionId,
+    this.sectionTitle,
+    required this.order,
+  });
+
+  /// A key neither bilibili's own client nor PiliPlus writes.
+  static const jsonKey = 'librepili_ugc_season';
+
+  /// The 合集's id (`ugc_season.id`).
+  final int id;
+  final String title;
+  final int? sectionId;
+  final String? sectionTitle;
+
+  /// Where the episode is in the 合集: its index once the sections' episodes
+  /// are put end to end, in their order (0 first).
+  final int order;
+
+  static String groupIdOf(int id) => 'ugcs_$id';
+
+  /// Order first, then the part (parts of one episode stay together; a
+  /// video has far fewer than 100000).
+  static int sortKeyOf(int order, int page) => order * 100000 + page;
+
+  /// Null for anything that is not a record of this shape: a record written
+  /// by a later build with something else under the key reads as without.
+  static UgcSeasonRecord? tryParse(Object? json) {
+    if (json case {'id': final int id, 'order': final int order}) {
+      return UgcSeasonRecord(
+        id: id,
+        title: json['title'] is String ? json['title'] as String : '',
+        sectionId: json['section_id'] is int ? json['section_id'] as int : null,
+        sectionTitle: json['section_title'] is String
+            ? json['section_title'] as String
+            : null,
+        order: order,
+      );
+    }
+    return null;
+  }
+
+  /// The record of [aid] in a 合集 as the video's own answer has it
+  /// (`view.ugc_season`, or the download panel's `ugcSeason` as JSON): its
+  /// `sections[].episodes[]`, in that order. Null when [aid] is in none.
+  static UgcSeasonRecord? fromSeasonJson(Object? season, int aid) {
+    if (season is! Map) return null;
+    final id = season['id'];
+    final sections = season['sections'];
+    if (id is! int || sections is! List) return null;
+    var order = 0;
+    for (final section in sections) {
+      if (section is! Map) continue;
+      final episodes = section['episodes'];
+      if (episodes is! List) continue;
+      for (final episode in episodes) {
+        if (episode is Map && episode['aid'] == aid) {
+          return UgcSeasonRecord(
+            id: id,
+            title: '${season['title'] ?? ''}',
+            sectionId: section['id'] is int ? section['id'] as int : null,
+            sectionTitle: section['title'] is String
+                ? section['title'] as String
+                : null,
+            order: order,
+          );
+        }
+        order++;
+      }
+    }
+    return null;
+  }
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'title': title,
+    'section_id': ?sectionId,
+    'section_title': ?sectionTitle,
+    'order': order,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is UgcSeasonRecord &&
+      other.id == id &&
+      other.title == title &&
+      other.sectionId == sectionId &&
+      other.sectionTitle == sectionTitle &&
+      other.order == order;
+
+  @override
+  int get hashCode => Object.hash(id, title, sectionId, sectionTitle, order);
 }
 
 class PageInfo {

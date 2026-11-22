@@ -4,7 +4,11 @@ import 'package:PiliPlus/pages/common/multi_select/base.dart'
 
 class DownloadPageInfo with MultiSelectData {
   final String pageId;
-  final String dirPath;
+
+  /// The page folders its entries are in: one for a video's parts or a
+  /// bangumi season, one per video for a 合集 (feature-logs/download-sync
+  /// design §1.2: files are not moved, a group can span several).
+  final Set<String> dirPaths;
   final String title;
   String cover;
   int sortKey;
@@ -13,7 +17,7 @@ class DownloadPageInfo with MultiSelectData {
 
   DownloadPageInfo({
     required this.pageId,
-    required this.dirPath,
+    required this.dirPaths,
     required this.title,
     required this.cover,
     required this.sortKey,

@@ -28,11 +28,17 @@ class LocalComments {
     required this.comments,
     required this.upMid,
     required this.fetchedAt,
+    this.firstFetchedAt,
   });
 
   final List<LocalComment> comments;
   final Int64? upMid;
   final DateTime? fetchedAt;
+
+  /// When the first of them were saved, for a file a sync has merged into
+  /// since (feature-logs/download-sync design §3.2); null for one saved
+  /// once.
+  final DateTime? firstFetchedAt;
 
   /// Null for a file of format 1, which has the plain words only.
   static LocalComments? parse(Map<String, dynamic> json, String dir) {
@@ -51,6 +57,7 @@ class LocalComments {
         _ => null,
       },
       fetchedAt: DateTime.tryParse('${json['fetchedAt']}'),
+      firstFetchedAt: DateTime.tryParse('${json['firstFetchedAt']}'),
     );
   }
 

@@ -156,8 +156,12 @@ class _LocalCommentList extends StatelessWidget {
                   const Text('热门评论', style: TextStyle(fontSize: 13)),
                   const Spacer(),
                   Text(
-                    '下载时保存的 ${comments.length} 条'
-                    '${fetchedAt == null ? '' : '（${_date(fetchedAt)}）'}',
+                    // merged into by a sync since: saved over time
+                    local.firstFetchedAt != null
+                        ? '已保存 ${comments.length} 条'
+                              '${fetchedAt == null ? '' : '（更新于 ${_date(fetchedAt)}）'}'
+                        : '下载时保存的 ${comments.length} 条'
+                              '${fetchedAt == null ? '' : '（${_date(fetchedAt)}）'}',
                     style: TextStyle(fontSize: 12, color: colorScheme.outline),
                   ),
                 ],

@@ -13380,7 +13380,7 @@ abstract final class SelfTest {
       result['searchHits'] = ctr.loadingState.value.data?.length;
       shots.add(await _shot('list_6_search'));
 
-      const menuItems = ['删除', '更新弹幕'];
+      const menuItems = ['删除', '同步弹幕和评论'];
       result['pass'] =
           shots.length == 6 &&
           shots.every((s) => s != null && !s.startsWith('failed')) &&

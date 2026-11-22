@@ -14,9 +14,11 @@ import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/http/video.dart';
 import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
 import 'package:PiliPlus/models_new/video/video_play_info/subtitle.dart';
+import 'package:PiliPlus/pages/video/reply/local_comments.dart';
 import 'package:PiliPlus/services/asr/asr_service.dart';
 import 'package:PiliPlus/services/asr/transcript_files.dart';
 import 'package:PiliPlus/services/download/download_progress.dart';
+import 'package:PiliPlus/services/download/download_sync.dart';
 import 'package:PiliPlus/services/download/preview_sheet.dart';
 import 'package:PiliPlus/services/subtitle_cache/subtitle_cache.dart';
 import 'package:PiliPlus/utils/extension/string_ext.dart';
@@ -86,20 +88,7 @@ abstract final class DownloadExtras {
       if (cancelled?.call() ?? false) throw const _Cancelled();
     }
 
-    try {
-      // this folder is the user's shareable copy: the absolute paths of this
-      // device (they hold the account / user name) are left out. The reader
-      // ([LocalPlayer]) resolves the video file locally anyway.
-      final info = entry.toJson()
-        ..remove('merged_path')
-        ..remove('merged_parts')
-        ..remove('extras_pending')
-        ..remove('transcript_pending');
-      await writeTextAtomic(
-        File(path.join(folder, infoName)),
-        const JsonEncoder.withIndent(' ').convert(info),
-      );
-    } catch (_) {}
+    await writeInfo(entry, folder);
     Future<void> step(String name, Future<Object?> Function() body) async {
       if (cancelled?.call() ?? false) return;
       progress?.extrasStart(name);
@@ -114,10 +103,14 @@ abstract final class DownloadExtras {
     }
 
     // always: it is small, and without it the offline page has no intro
+    final season = entry.ugcSeason;
     await step(
       DownloadProgress.stepIntro,
       () => _intro(entry, folder, base, check),
     );
+    // the 合集 as the video's own answer has it (the entry's record is saved
+    // when the extras are done): the shareable copy too
+    if (entry.ugcSeason != season) await writeInfo(entry, folder);
 
     if (Pref.dlSaveCover) {
       await step(DownloadProgress.stepCover, () async {
@@ -183,6 +176,39 @@ abstract final class DownloadExtras {
       });
     }
     return written;
+  }
+
+  /// Writes [infoName] (the record's shareable copy) into [folder]; a
+  /// failure is let go. The absolute paths of this device (they hold the
+  /// account / user name) are left out: the reader ([LocalPlayer]) resolves
+  /// the video file locally anyway.
+  static Future<void> writeInfo(
+    BiliDownloadEntryInfo entry,
+    String folder,
+  ) async {
+    try {
+      final info = entry.toJson()
+        ..remove('merged_path')
+        ..remove('merged_parts')
+        ..remove('extras_pending')
+        ..remove('transcript_pending');
+      await writeTextAtomic(
+        File(path.join(folder, infoName)),
+        const JsonEncoder.withIndent(' ').convert(info),
+      );
+    } catch (_) {}
+  }
+
+  /// The 合集 [view] (the video's answer) puts [entry] in, set on it
+  /// (feature-logs/download-sync design §3.1). One it is in no more is
+  /// left as recorded: an answer without the 合集 says nothing for sure.
+  static void takeSeason(BiliDownloadEntryInfo entry, Map view) {
+    if (entry.ep != null) return;
+    final season = UgcSeasonRecord.fromSeasonJson(
+      view['ugc_season'],
+      entry.avid,
+    );
+    if (season != null) entry.ugcSeason = season;
   }
 
   /// The video file of [base] in [folder]: the extensions a merge or a
@@ -279,6 +305,7 @@ abstract final class DownloadExtras {
       await WbiSign.makSign({'bvid': entry.bvid}),
     );
     if (view is! Map<String, dynamic>) throw StateError('view: $view');
+    takeSeason(entry, view);
     // the whole season's episodes: large, and not shown offline
     view.remove('ugc_season');
     check();
@@ -351,6 +378,62 @@ abstract final class DownloadExtras {
     bool Function()? cancelled,
     DownloadProgress? progress,
   ) async {
+    // the parts of one video share its comments: another part's, saved
+    // lately, are copied instead of asked for again (design §4)
+    if (await copyRecentComments(entry, folder, base, check: check)
+        case final from?) {
+      return 'copied from $from';
+    }
+    final (:items, :images) = await fetchComments(
+      entry,
+      folder,
+      check: check,
+      cancelled: cancelled,
+      progress: progress,
+    );
+    check();
+    await writeTextAtomic(
+      File(path.join(folder, '$base$commentsSuffix')),
+      const JsonEncoder.withIndent(' ').convert(commentsJson(entry, items)),
+    );
+    return '${items.length} comments, $images images';
+  }
+
+  /// A comments file of [entry]'s video holding [items] (format 2: 1 with
+  /// `pb`, `files`, `avatarFile` and `upMid`; readers of 1 read it as
+  /// before). [firstFetchedAt]: when the oldest of them was first saved (a
+  /// sync's, design §3.2; readers that do not know it pass over it).
+  static Map<String, Object?> commentsJson(
+    BiliDownloadEntryInfo entry,
+    List<Map<String, Object?>> items, {
+    String? firstFetchedAt,
+  }) => {
+    'format': 'librepili-comments-2',
+    'oid': entry.avid,
+    'bvid': entry.bvid,
+    'upMid': ?entry.ownerId,
+    'title': entry.showTitle,
+    'sort': 'hot',
+    'fetchedAt': DateTime.now().toIso8601String(),
+    'firstFetchedAt': ?firstFetchedAt,
+    'count': items.length,
+    'comments': items,
+  };
+
+  /// [entry]'s video's hot comments, as many as 下载评论数 says, each with
+  /// up to 每条评论保存回复数 replies, their images saved into [folder]
+  /// ([CommentImages]). [stopAtWall] (a sync's): a risk-control answer
+  /// ([DownloadSync.isWall]) throws [SyncWall] instead of keeping what came
+  /// before it.
+  static Future<({List<Map<String, Object?>> items, int images})>
+  fetchComments(
+    BiliDownloadEntryInfo entry,
+    String folder, {
+    required void Function() check,
+    bool Function()? cancelled,
+    DownloadProgress? progress,
+    bool stopAtWall = false,
+  }) async {
     final maxRoots = Pref.dlCommentCount;
     final maxReplies = Pref.dlReplyCount;
     // bangumi episodes are commented on by aid as well
@@ -373,6 +456,7 @@ abstract final class DownloadExtras {
         cursorNext: cursorNext,
       );
       if (res is! Success<MainListReply>) {
+        if (stopAtWall) SyncWall.check(res);
         if (roots.isEmpty) throw StateError('$res');
         break;
       }
@@ -396,7 +480,13 @@ abstract final class DownloadExtras {
         var replies = root.replies.toList();
         final wanted = math.min(maxReplies, root.count.toInt());
         if (replies.length < wanted) {
-          replies = await _replies(oid, root.id.toInt(), wanted, check);
+          replies = await _replies(
+            oid,
+            root.id.toInt(),
+            wanted,
+            check,
+            stopAtWall: stopAtWall,
+          );
         }
         // its pictures are fetched while the next ones' replies are asked
         pending.add(_withReplies(root, replies.take(maxReplies), images));
@@ -406,26 +496,131 @@ abstract final class DownloadExtras {
       // a cancelled export leaves nothing being written into the folder
       await images.settled();
     }
+    return (items: items, images: images.saved);
+  }
 
-    final json = {
-      // 2: 1 with `pb`, `files`, `avatarFile` and `upMid` (readers of 1
-      // read it as before)
-      'format': 'librepili-comments-2',
-      'oid': oid,
-      'bvid': entry.bvid,
-      'upMid': ?entry.ownerId,
-      'title': entry.showTitle,
-      'sort': 'hot',
-      'fetchedAt': DateTime.now().toIso8601String(),
-      'count': items.length,
-      'comments': items,
-    };
-    check();
+  /// The other downloads of [entry]'s video (its other parts), the download
+  /// service's list; null: none known (a test, or no service).
+  static Iterable<BiliDownloadEntryInfo> Function(BiliDownloadEntryInfo entry)?
+  siblingsOf;
+
+  /// How old another part's comments may be to be copied (user 2026-11-22
+  /// D5).
+  static const recentComments = Duration(hours: 24);
+
+  /// The comments file of [entry] beside its video; null without a video.
+  static File? commentsFileOf(BiliDownloadEntryInfo entry) {
+    final merged = entry.mergedPath;
+    if (merged == null) return null;
+    return File(
+      path.join(
+        path.dirname(merged),
+        '${path.basenameWithoutExtension(merged)}$commentsSuffix',
+      ),
+    );
+  }
+
+  /// A saved comments file as JSON; null when it is not one of format 2
+  /// (format 1 has no `pb`: not merged, not copied).
+  static Map<String, dynamic>? readComments(File file) {
+    try {
+      final json = jsonDecode(file.readAsStringSync());
+      if (json is Map<String, dynamic> &&
+          json['format'] == 'librepili-comments-2' &&
+          json['comments'] is List) {
+        return json;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Copies the comments another part of [entry]'s video saved within
+  /// [recentComments] (the newest), and the files under [CommentImages.
+  /// dirName] they point at, into [folder] as [base]'s. Returns the file
+  /// copied, null when there was none (nothing written then).
+  static Future<String?> copyRecentComments(
+    BiliDownloadEntryInfo entry,
+    String folder,
+    String base, {
+    void Function()? check,
+  }) async {
+    final now = DateTime.now();
+    File? best;
+    Map<String, dynamic>? bestJson;
+    DateTime? bestAt;
+    for (final sibling
+        in siblingsOf?.call(entry) ?? const <BiliDownloadEntryInfo>[]) {
+      if (sibling.avid != entry.avid || sibling.key == entry.key) continue;
+      final file = commentsFileOf(sibling);
+      if (file == null || !file.existsSync()) continue;
+      if (path.equals(file.parent.path, folder)) continue;
+      final json = readComments(file);
+      final at = DateTime.tryParse('${json?['fetchedAt']}');
+      if (json == null || at == null || now.difference(at) > recentComments) {
+        continue;
+      }
+      if (bestAt == null || at.isAfter(bestAt)) {
+        best = file;
+        bestJson = json;
+        bestAt = at;
+      }
+    }
+    if (best == null) return null;
+    await writeComments(
+      bestJson!,
+      from: [best.parent.path],
+      folder: folder,
+      base: base,
+      title: entry.showTitle,
+      check: check,
+    );
+    return best.path;
+  }
+
+  /// Writes [json] as [base]'s comments in [folder], [title] its own: the
+  /// image files it points at that [folder] lacks are copied over first,
+  /// each from the first of the folders [from] that has it; then the file,
+  /// whole or not at all.
+  static Future<void> writeComments(
+    Map<String, Object?> json, {
+    required List<String> from,
+    required String folder,
+    required String base,
+    required String title,
+    void Function()? check,
+  }) async {
+    final files = DownloadSync.referencedFiles(
+      (json['comments'] as List).whereType<Map>(),
+    );
+    for (final rel in files) {
+      final dst = LocalComments.inside(folder, rel);
+      if (dst == null) continue;
+      final target = File(dst);
+      if (target.existsSync()) continue;
+      final src = from
+          .where((dir) => !path.equals(dir, folder))
+          .map((dir) => LocalComments.inside(dir, rel))
+          .firstWhere((f) => f != null && File(f).existsSync(), orElse: () => null);
+      if (src == null) continue;
+      check?.call();
+      // not recursive above it: the video's folder must be there
+      await target.parent.create();
+      final part = '$dst.part';
+      try {
+        await File(src).copy(part);
+        await File(part).rename(dst);
+      } catch (_) {
+        try {
+          await File(part).delete();
+        } catch (_) {}
+        rethrow;
+      }
+    }
+    check?.call();
     await writeTextAtomic(
       File(path.join(folder, '$base$commentsSuffix')),
-      const JsonEncoder.withIndent(' ').convert(json),
+      const JsonEncoder.withIndent(' ').convert({...json, 'title': title}),
     );
-    return '${items.length} comments, ${images.saved} images';
   }
 
   static Future<Map<String, Object?>> _withReplies(
@@ -444,8 +639,9 @@ abstract final class DownloadExtras {
     int oid,
     int root,
     int wanted,
-    void Function() check,
-  ) async {
+    void Function() check, {
+    bool stopAtWall = false,
+  }) async {
     final out = <ReplyInfo>[];
     String? offset;
     while (out.length < wanted) {
@@ -458,7 +654,10 @@ abstract final class DownloadExtras {
         mode: Mode.MAIN_LIST_HOT,
         offset: offset,
       );
-      if (res is! Success<DetailListReply>) break;
+      if (res is! Success<DetailListReply>) {
+        if (stopAtWall) SyncWall.check(res);
+        break;
+      }
       final page = res.response;
       out.addAll(page.root.replies);
       offset = page.paginationReply.nextOffset;

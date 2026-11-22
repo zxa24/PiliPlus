@@ -9,10 +9,12 @@ import 'package:PiliPlus/models/common/setting_type.dart';
 import 'package:PiliPlus/models/common/stat_type.dart';
 import 'package:PiliPlus/models/common/video/video_quality.dart';
 import 'package:PiliPlus/models_new/pgc/pgc_info_model/episode.dart' as pgc;
+import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
 import 'package:PiliPlus/models_new/pgc/pgc_info_model/result.dart';
 import 'package:PiliPlus/models_new/video/video_detail/data.dart';
 import 'package:PiliPlus/models_new/video/video_detail/episode.dart' as ugc;
 import 'package:PiliPlus/models_new/video/video_detail/page.dart';
+import 'package:PiliPlus/models_new/video/video_detail/ugc_season.dart';
 import 'package:PiliPlus/pages/download/view.dart';
 import 'package:PiliPlus/pages/setting/common_setting.dart';
 import 'package:PiliPlus/pages/video/controller.dart';
@@ -294,6 +296,10 @@ class _DownloadPanelState extends State<DownloadPanel> {
             parent == null ? widget.videoDetail : null,
             parent,
             _quality,
+            ugcSeason: seasonRecordOf(
+              widget.videoDetail?.ugcSeason,
+              parent?.aid ?? widget.videoDetail?.aid,
+            ),
           );
           break;
         case ugc.EpisodeItem episode:
@@ -302,6 +308,7 @@ class _DownloadPanelState extends State<DownloadPanel> {
             null,
             episode,
             _quality,
+            ugcSeason: seasonRecordOf(widget.videoDetail?.ugcSeason, episode.aid),
           );
           break;
         case pgc.EpisodeItem episode:
@@ -617,4 +624,32 @@ class _DownloadPanelState extends State<DownloadPanel> {
       ),
     );
   }
+}
+
+/// LibrePili: [aid]'s place in [season] (feature-logs/download-sync design
+/// §3.1), or null when it is in none. A section's episodes may have been
+/// turned around in place by its 倒序 button (`SectionItem.isReversed`):
+/// counted in their own order.
+UgcSeasonRecord? seasonRecordOf(UgcSeason? season, int? aid) {
+  final id = season?.id;
+  final sections = season?.sections;
+  if (id == null || sections == null || aid == null) return null;
+  var order = 0;
+  for (final section in sections) {
+    final episodes = section.episodes ?? const <ugc.EpisodeItem>[];
+    final n = episodes.length;
+    for (var i = 0; i < n; i++) {
+      if (episodes[i].aid == aid) {
+        return UgcSeasonRecord(
+          id: id,
+          title: season!.title ?? '',
+          sectionId: section.id,
+          sectionTitle: section.title,
+          order: order + (section.isReversed ? n - 1 - i : i),
+        );
+      }
+    }
+    order += n;
+  }
+  return null;
 }
