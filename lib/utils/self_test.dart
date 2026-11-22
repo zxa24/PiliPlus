@@ -1180,6 +1180,15 @@ abstract final class SelfTest {
         () => _download(bvid, qn, keep: args.contains('--keep')),
       );
     }
+    // every part of a video, kept, no deadline (a long multi-part video
+    // downloaded by a separate instance; user 2026-11-22 「你再开一个实例下载」)
+    if (_arg(args, '--download-all') case final bvid?) {
+      final qn = int.tryParse(_arg(args, '--qn') ?? '') ?? 80;
+      if (args.contains('--no-comments')) {
+        await GStorage.setting.put(SettingBoxKey.dlSaveComments, false);
+      }
+      await scenario('downloadAll', () => _downloadAll(bvid, qn));
+    }
     if (_arg(args, '--download-queue') case final first?) {
       final i = args.indexOf('--download-queue');
       _shots = _arg(args, '--shots') ?? _shots;
@@ -13393,6 +13402,102 @@ abstract final class SelfTest {
         await root.delete(recursive: true);
       } catch (_) {}
     }
+  }
+
+  /// Queues every part of [bvid] at [qn] and waits, without a deadline,
+  /// until each is complete with its extras saved, or nothing has moved
+  /// for 30 minutes. Keeps everything; reports each part's state.
+  static Future<Map<String, dynamic>> _downloadAll(String bvid, int qn) async {
+    final service = Get.find<DownloadService>();
+    await service.waitForInitialization;
+    final res = await VideoHttp.videoIntro(bvid: bvid);
+    if (res is! Success<VideoDetailData>) {
+      return {'pass': false, 'error': 'videoIntro failed: $res'};
+    }
+    final detail = res.response;
+    final pages = detail.pages!;
+    final cids = {for (final p in pages) p.cid!};
+    final quality = VideoQuality.fromCode(qn);
+    for (final page in pages) {
+      service.downloadVideo(page, detail, null, quality);
+    }
+
+    List<BiliDownloadEntryInfo> ours() =>
+        [
+              ...service.waitDownloadQueue,
+              ...service.extrasQueue,
+              ...service.downloadList,
+            ]
+            .whereType<BiliDownloadEntryInfo>()
+            .where((e) => cids.contains(e.cid))
+            .toList();
+    bool finished(BiliDownloadEntryInfo e) =>
+        e.isCompleted && !e.extrasPending && !service.isSavingExtras(e);
+    Map<String, int> counts() {
+      final out = <String, int>{};
+      final seen = <int>{};
+      for (final e in ours()) {
+        if (!seen.add(e.cid)) continue;
+        final k = finished(e) ? 'done' : e.status.name;
+        out[k] = (out[k] ?? 0) + 1;
+      }
+      return out;
+    }
+
+    _progress = () => {
+      'parts': cids.length,
+      'counts': counts(),
+      'current': switch (service.curDownload.value) {
+        final BiliDownloadEntryInfo e when cids.contains(e.cid) => {
+          'page': e.pageData?.page,
+          'status': e.status.name,
+          'progress': (e.progress.value * 1000).round() / 10,
+        },
+        _ => null,
+      },
+      'lastError': service.lastError,
+    };
+    var lastKey = '';
+    var lastMove = DateTime.now();
+    while (true) {
+      await Future.delayed(const Duration(seconds: 10));
+      final entries = ours();
+      final done = {for (final e in entries) if (finished(e)) e.cid};
+      if (done.length == cids.length) break;
+      final cur = service.curDownload.value;
+      final key =
+          '${done.length} ${cur?.key} ${cur?.progress.value} '
+          '${entries.map((e) => e.status.name).join(',')}';
+      if (key != lastKey) {
+        lastKey = key;
+        lastMove = DateTime.now();
+      } else if (DateTime.now().difference(lastMove) >
+          const Duration(minutes: 30)) {
+        break;
+      }
+    }
+    final entries = ours();
+    final parts = [
+      for (final p in pages)
+        if (entries.firstWhereOrNull((e) => e.cid == p.cid) case final e?)
+          {
+            'page': p.page,
+            'state': finished(e) ? 'done' : e.status.name,
+            'quality': e.qualityLabel,
+            'folder': e.entryDirPath,
+          }
+        else
+          {'page': p.page, 'state': 'missing'},
+    ];
+    final allDone = parts.every((p) => p['state'] == 'done');
+    return {
+      'pass': allDone,
+      'bvid': bvid,
+      'title': detail.title,
+      'counts': counts(),
+      'lastError': service.lastError,
+      'parts': parts,
+    };
   }
 
   static Future<Map<String, dynamic>> _download(
