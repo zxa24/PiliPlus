@@ -9,10 +9,10 @@ class DownloadPageInfo with MultiSelectData {
   /// bangumi season, one per video for a 合集 (feature-logs/download-sync
   /// design §1.2: files are not moved, a group can span several).
   final Set<String> dirPaths;
-  final String title;
+  String title;
   String cover;
   int sortKey;
-  final int? seasonType;
+  int? seasonType;
   final List<DownloadEntry> entries;
 
   DownloadPageInfo({

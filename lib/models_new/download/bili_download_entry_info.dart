@@ -61,11 +61,43 @@ class BiliDownloadEntryInfo extends DownloadEntry {
   /// season's, to this app and to the other clients that read the record.
   UgcSeasonRecord? ugcSeason;
 
-  /// LibrePili: [ugcSeason] was taken from another part of the video when
-  /// the list was built, not read from this record (pages/download
-  /// controller's `buildDownloadPages`): a sync saves it (review 1, item
-  /// 7). Not saved.
-  bool ugcSeasonInferred = false;
+  /// LibrePili: the 合集 another part of the video has, taken when the list
+  /// was built (pages/download controller's `buildDownloadPages`) for a
+  /// record without [ugcSeason]: it groups and orders the entry ([season])
+  /// but is never written ([toJson], `librepili.json`); a sync puts it in
+  /// [ugcSeason] only once the video's own answer has it (review 2 item 3).
+  UgcSeasonRecord? inferredSeason;
+
+  /// [ugcSeason], or else [inferredSeason]: what the list groups by.
+  UgcSeasonRecord? get season => ugcSeason ?? inferredSeason;
+
+  /// LibrePili: [ugcSeason] set in memory ([seasonChanges]) and not yet
+  /// written to `entry.json` by a save that succeeded ([seasonSaved]):
+  /// a sync saves it again (review 2 item 4). Not saved.
+  int seasonChanges = 0;
+  int seasonSaved = 0;
+  bool get seasonUnsaved => seasonChanges != seasonSaved;
+
+  /// [ugcSeason] set to [record], counted unsaved when it changes.
+  void setSeason(UgcSeasonRecord record) {
+    if (record == ugcSeason) return;
+    ugcSeason = record;
+    seasonChanges++;
+  }
+
+  /// LibrePili: `librepili.json` beside the video could not be written; a
+  /// sync writes it again (review 2 item 4). Not saved.
+  bool infoUnwritten = false;
+
+  /// [other]'s 合集 (the same download, another object: the list read again
+  /// while its extras ran), and whether it is on disk yet (review 2 item
+  /// 13): this one's next save keeps it.
+  void takeSeasonOf(BiliDownloadEntryInfo other) {
+    ugcSeason = other.ugcSeason;
+    seasonChanges = other.seasonChanges;
+    seasonSaved = other.seasonSaved;
+    infoUnwritten = other.infoUnwritten;
+  }
 
   /// Absolute path of the merged single-file video (audio + video), set once
   /// the downloaded DASH streams have been remuxed. Null for legacy entries
@@ -123,13 +155,13 @@ class BiliDownloadEntryInfo extends DownloadEntry {
   /// neither a bangumi season (`seasonId`, a number) nor a video (its avid,
   /// a number) nor a YouTube video (`yt_<id>`).
   @override
-  String get groupId => switch (ugcSeason) {
+  String get groupId => switch (season) {
     final season? when ep == null => UgcSeasonRecord.groupIdOf(season.id),
     _ => pageId,
   };
 
   @override
-  String get groupTitle => switch (ugcSeason) {
+  String get groupTitle => switch (season) {
     final season? when ep == null && season.title.isNotEmpty => season.title,
     _ => title,
   };
@@ -138,7 +170,7 @@ class BiliDownloadEntryInfo extends DownloadEntry {
   @override
   int get sortKey {
     final page = pageData?.page ?? 0;
-    return switch (ugcSeason) {
+    return switch (season) {
       final season? when ep == null => UgcSeasonRecord.sortKeyOf(
         season.order,
         page,
@@ -349,6 +381,67 @@ class BiliDownloadEntryInfo extends DownloadEntry {
     if (transcriptPending) 'transcript_pending': true,
     UgcSeasonRecord.jsonKey: ?ugcSeason?.toJson(),
   };
+
+  /// Every top-level key [toJson] can write: [toJsonOver] drops these from
+  /// the record on disk (one left out now, as `merged_path` of a video
+  /// moved, must not come back from there).
+  static const ownKeys = {
+    'media_type',
+    'has_dash_audio',
+    'is_completed',
+    'total_bytes',
+    'downloaded_bytes',
+    'title',
+    'type_tag',
+    'cover',
+    'video_quality',
+    'prefered_video_quality',
+    'quality_pithy_description',
+    'guessed_total_bytes',
+    'total_time_milli',
+    'danmaku_count',
+    'time_update_stamp',
+    'time_create_stamp',
+    'can_play_in_advance',
+    'interrupt_transform_temp_file',
+    'avid',
+    'spid',
+    'bvid',
+    'owner_id',
+    'owner_name',
+    'page_data',
+    'season_id',
+    'source',
+    'ep',
+    'merged_path',
+    'merged_parts',
+    'extras_pending',
+    'transcript_pending',
+    UgcSeasonRecord.jsonKey,
+  };
+
+  /// [toJson] over [disk], the record as it is on disk (review 2 item 6):
+  /// the keys this model does not know (another client's: PiliPlus, the
+  /// official app) are kept, after this model's own; so are the ones it
+  /// does not know inside `page_data`, `source` and `ep`. A record without
+  /// such keys is written as [toJson] alone writes it.
+  Map<String, dynamic> toJsonOver(Map<String, dynamic>? disk) {
+    final out = toJson();
+    if (disk == null) return out;
+    for (final MapEntry(:key, :value) in out.entries.toList()) {
+      if ((disk[key], value) case (final Map old, final Map now)) {
+        out[key] = {
+          ...now,
+          for (final MapEntry(key: sub, value: v) in old.entries)
+            if (!now.containsKey(sub)) sub: v,
+        };
+      }
+    }
+    for (final MapEntry(:key, :value) in disk.entries) {
+      if (!ownKeys.contains(key)) out[key] = value;
+    }
+    return out;
+  }
 }
 
 /// LibrePili: a video's 合集 and its place there (feature-logs/download-sync

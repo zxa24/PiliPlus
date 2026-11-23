@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:collection/collection.dart' show mergeSort;
+
 import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
 import 'package:PiliPlus/models_new/download/download_info.dart';
 import 'package:PiliPlus/pages/common/multi_select/base.dart'
@@ -50,26 +52,7 @@ class DownloadPageController extends GetxController
       badge: (e) => _downloadService.platformOf(e).groupBadge(e),
     );
     if (enableMultiSelect.value) {
-      // the items are rebuilt here: carry the selection over by pageId, so
-      // the count keeps matching the ticks — or by an entry in it: a sync
-      // can move a group's entries to another id (review 1 item 9)
-      final checked = {
-        for (final page in pages)
-          if (page.checked) page.pageId,
-      };
-      final checkedKeys = {
-        for (final page in pages)
-          if (page.checked) ...page.entries.map((e) => e.key),
-      };
-      int count = 0;
-      for (final page in list) {
-        if (checked.contains(page.pageId) ||
-            page.entries.any((e) => checkedKeys.contains(e.key))) {
-          page.checked = true;
-          count++;
-        }
-      }
-      rxCount.value = count;
+      final count = rxCount.value = carryChecked(pages, list);
       if (count == 0) {
         enableMultiSelect.value = false;
       }
@@ -109,16 +92,43 @@ class DownloadPageController extends GetxController
   }
 }
 
+/// LibrePili: the multi-select carried from [before] to [after] (the list
+/// rebuilt) by entry (review 2 item 1); returns how many are ticked. A
+/// group of [after] is ticked only when every entry in it was ticked in
+/// [before]: a sync or a finished part can move entries into another group
+/// (a 合集), and one ticked must never tick the others there, as a delete
+/// or a sync acts on the ticked groups' entries.
+int carryChecked(
+  Iterable<DownloadPageInfo> before,
+  List<DownloadPageInfo> after,
+) {
+  final checkedKeys = {
+    for (final page in before)
+      if (page.checked) ...page.entries.map((e) => e.key),
+  };
+  var count = 0;
+  for (final page in after) {
+    page.checked =
+        page.entries.isNotEmpty &&
+        page.entries.every((e) => checkedKeys.contains(e.key));
+    if (page.checked) count++;
+  }
+  return count;
+}
+
 /// LibrePili: the list's groups of [entries] (feature-logs/download-sync
 /// design §3.1): one per [DownloadEntry.groupId] — a video's parts, a
 /// bangumi season, a 合集's episodes over their several folders — in the
-/// order of [entries]; each group's cover is its first entry's (by
-/// [DownloadEntry.sortKey]). [badge]: the group's season badge.
+/// order of [entries]. A group's entries are in [DownloadEntry.sortKey]
+/// order: the first (episode 1, part 1) gives its cover, title and badge,
+/// and stands for it in its menu (review 2 item 15). [badge]: the group's
+/// season badge.
 ///
 /// The parts of one video are in one 合集: a part without the record (one
-/// downloaded before it was kept) takes a sibling's, in memory (its record
-/// on disk gets it with its next save), so it neither shows apart nor is
-/// deleted with a group it is not listed in.
+/// downloaded before it was kept) takes a sibling's, in memory only
+/// ([BiliDownloadEntryInfo.inferredSeason]: never saved; a sync records
+/// it once the video's own answer has it), so it neither shows apart nor
+/// is deleted with a group it is not listed in.
 List<DownloadPageInfo> buildDownloadPages(
   Iterable<DownloadEntry> entries, {
   required int? Function(DownloadEntry entry) badge,
@@ -135,23 +145,11 @@ List<DownloadPageInfo> buildDownloadPages(
   final list = <DownloadPageInfo>[];
   final byId = <String, DownloadPageInfo>{};
   for (final entry in entries) {
-    if (entry case final BiliDownloadEntryInfo e
-        when e.ep == null && e.ugcSeason == null) {
-      if (seasonOf[e.avid] case final season?) {
-        e
-          ..ugcSeason = season
-          ..ugcSeasonInferred = true;
-      }
+    if (entry case final BiliDownloadEntryInfo e when e.ep == null) {
+      e.inferredSeason = e.ugcSeason == null ? seasonOf[e.avid] : null;
     }
     final pageId = entry.groupId;
-    final page = byId[pageId];
-    if (page != null) {
-      final sortKey = entry.sortKey;
-      if (sortKey < page.sortKey) {
-        page
-          ..cover = entry.cover
-          ..sortKey = sortKey;
-      }
+    if (byId[pageId] case final page?) {
       page.entries.add(entry);
       page.dirPaths.add(entry.pageDirPath);
     } else {
@@ -167,6 +165,17 @@ List<DownloadPageInfo> buildDownloadPages(
       byId[pageId] = created;
       list.add(created);
     }
+  }
+  for (final page in list) {
+    if (page.entries.length < 2) continue;
+    // stable: equal keys keep the list's order
+    mergeSort(page.entries, compare: (a, b) => a.sortKey.compareTo(b.sortKey));
+    final first = page.entries.first;
+    page
+      ..title = first.groupTitle
+      ..cover = first.cover
+      ..sortKey = first.sortKey
+      ..seasonType = badge(first);
   }
   return list;
 }

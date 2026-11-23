@@ -263,7 +263,8 @@ void main() {
     );
     final p2 = h.entry(fixtureP2);
     buildDownloadPages(h.service.downloadList, badge: (_) => null);
-    expect(p2.ugcSeasonInferred, isTrue);
+    expect(p2.inferredSeason?.id, 88);
+    expect(p2.ugcSeason, isNull);
     expect(
       readEntryJson(
         h.root.path,
@@ -278,7 +279,8 @@ void main() {
       readEntryJson(h.root.path, fixtureP2)[UgcSeasonRecord.jsonKey],
       containsPair('id', 88),
     );
-    expect(p2.ugcSeasonInferred, isFalse);
+    expect(p2.ugcSeason?.id, 88);
+    expect(p2.inferredSeason, isNull);
     final info = jsonDecode(
       File(
         path.join(exportOf(p2Name), DownloadExtras.infoName),

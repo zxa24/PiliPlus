@@ -54,27 +54,48 @@ abstract final class DownloadSync {
   /// Saved comments ([DownloadExtras.replyToJson]'s maps), the ones
   /// [fresh] (just fetched, in their order) first, then those of [olds]
   /// not returned again in the order they had. [olds]: the saved lists,
-  /// the newest first — a comment in more than one is taken from the first
-  /// that has it (one aid's parts can hold copies of different days).
+  /// the newest first (one aid's parts can hold copies of different days).
   ///
-  /// One returned again ([mergeComment]) takes the new numbers and `pb`,
-  /// keeps the saved copies of its images, and its replies are merged the
-  /// same way.
+  /// A comment in more than one is merged from all of them ([mergeComment],
+  /// review 2 item 2): the fields of the newest copy (the fresh one when it
+  /// came back), and from every copy the replies (merged the same way, so
+  /// a reply only an older copy kept stays) and the saved images (`files`,
+  /// `pictures`, `emotes`).
   static List<Map<String, Object?>> mergeComments(
     List<Map<String, Object?>> fresh,
     List<List<Map<String, Object?>>> olds,
   ) {
+    var out = _unique(fresh);
+    for (final old in olds) {
+      out = _union(out, old);
+    }
+    return out;
+  }
+
+  /// [list] with each rpid once (its first).
+  static List<Map<String, Object?>> _unique(List<Map<String, Object?>> list) {
+    final seen = <Object?>{};
+    return [
+      for (final c in list)
+        if (seen.add(rpidOf(c))) c,
+    ];
+  }
+
+  /// [newer]'s comments, each merged with [older]'s copy, then [older]'s
+  /// others in their order.
+  static List<Map<String, Object?>> _union(
+    List<Map<String, Object?>> newer,
+    List<Map<String, Object?>> older,
+  ) {
     final old = <Object?, Map<String, Object?>>{};
-    for (final list in olds) {
-      for (final c in list) {
-        old.putIfAbsent(rpidOf(c), () => c);
-      }
+    for (final c in older) {
+      old.putIfAbsent(rpidOf(c), () => c);
     }
     final out = <Map<String, Object?>>[];
     final seen = <Object?>{};
-    for (final c in fresh) {
+    for (final c in newer) {
       final id = rpidOf(c);
-      if (!seen.add(id)) continue;
+      seen.add(id);
       out.add(switch (old[id]) {
         final saved? => mergeComment(saved, c),
         null => c,
@@ -86,20 +107,31 @@ abstract final class DownloadSync {
     return out;
   }
 
-  /// [saved] updated by [fresh] (the same comment): [fresh]'s fields over
-  /// [saved]'s — one [fresh] lacks (an image that failed this time) stays
-  /// as saved —, `files` both sets (the URLs of both `pb`s point at saved
-  /// copies), `replies` merged by [mergeComments].
+  /// [saved] updated by [fresh] (the same comment, a newer copy): [fresh]'s
+  /// fields over [saved]'s — one [fresh] lacks (an image that failed this
+  /// time) stays as saved —, the saved images of both (`files`, `emotes`:
+  /// both maps; `pictures`: [fresh]'s, then those only [saved] has: the
+  /// URLs of both `pb`s point at saved copies, review 2 P14), `replies`
+  /// merged by [mergeComments].
   static Map<String, Object?> mergeComment(
     Map<String, Object?> saved,
     Map<String, Object?> fresh,
   ) {
-    final files = {
-      ...?(saved['files'] as Map?)?.cast<String, Object?>(),
-      ...?(fresh['files'] as Map?)?.cast<String, Object?>(),
-    };
     final merged = {...saved, ...fresh};
-    if (files.isNotEmpty) merged['files'] = files;
+    for (final key in const ['files', 'emotes']) {
+      final both = {
+        ...?(saved[key] as Map?)?.cast<String, Object?>(),
+        ...?(fresh[key] as Map?)?.cast<String, Object?>(),
+      };
+      if (both.isNotEmpty) merged[key] = both;
+    }
+    if (saved['pictures'] is List || fresh['pictures'] is List) {
+      final pictures = <Object?>{
+        ...?(fresh['pictures'] as List?),
+        ...?(saved['pictures'] as List?),
+      };
+      merged['pictures'] = pictures.toList();
+    }
     final savedReplies = _list(saved['replies']);
     final freshReplies = _list(fresh['replies']);
     if (savedReplies != null || freshReplies != null) {

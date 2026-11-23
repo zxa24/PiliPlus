@@ -77,7 +77,10 @@ void main() {
       final p2 = entry(fixtureP2);
       final pages = buildDownloadPages([p2, p1], badge: (_) => null);
       expect(pages, hasLength(1));
-      expect(p2.ugcSeason, _season);
+      // in memory only (review 2 item 3)
+      expect(p2.inferredSeason, _season);
+      expect(p2.ugcSeason, isNull);
+      expect(p2.toJson().containsKey(UgcSeasonRecord.jsonKey), isFalse);
     });
 
     test('no records: groups as before', () {

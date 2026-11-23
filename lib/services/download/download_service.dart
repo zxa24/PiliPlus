@@ -32,6 +32,7 @@ import 'package:PiliPlus/models_new/video/video_detail/page.dart';
 import 'package:PiliPlus/services/event_log.dart';
 import 'package:PiliPlus/services/subtitle_cache/subtitle_cache.dart';
 import 'package:PiliPlus/services/asr/transcript_files.dart';
+import 'package:PiliPlus/services/download/comment_files.dart';
 import 'package:PiliPlus/services/download/download_extras.dart';
 import 'package:PiliPlus/services/download/download_keepalive.dart';
 import 'package:PiliPlus/services/download/download_manager.dart';
@@ -1025,7 +1026,11 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   Future<void> _createDownload(BiliDownloadEntryInfo entry) async {
     final entryDir = await _getDownloadEntryDir(entry);
     final entryJsonFile = File(path.join(entryDir.path, _entryFile));
-    await entryJsonFile.writeAsString(jsonEncode(entry.toJson()));
+    // a record already there (another client's): its own keys stay
+    // (review 2 item 6)
+    await entryJsonFile.writeAsString(
+      jsonEncode(entry.toJsonOver(_BiliPlatform.readRecord(entryJsonFile))),
+    );
     entry
       ..pageDirPath = entryDir.parent.path
       ..entryDirPath = entryDir.path
@@ -1254,6 +1259,11 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   /// A run met a risk-control wall: the runs queued behind it are dropped
   /// (review 1 item 10); reset once none is left.
   bool _syncWalled = false;
+
+  /// The videos (aids) whose comments a sync has done since the runs began
+  /// (review 2 item 17: once across runs queued back to back, as within
+  /// one); cleared when none is left.
+  final _syncCommentsDone = <int>{};
 
   /// A sync writing into a part's folders now, by the part (review 1 item
   /// 8: a delete of that part waits for it).
@@ -1892,6 +1902,14 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     if (!identical(listed, entry)) {
       listed.extrasPending = entry.extrasPending;
       platformOf(entry).copyCommentsRetry(from: entry, to: listed);
+      // the 合集 the intro step found, and whether it is on disk yet
+      // (review 2 item 13): the listed one's next save keeps it
+      if ((entry, listed) case (
+        final BiliDownloadEntryInfo from,
+        final BiliDownloadEntryInfo to,
+      )) {
+        to.takeSeasonOf(from);
+      }
     }
     _scheduleComments(listed);
   }
@@ -2346,7 +2364,9 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     final keys = {for (final e in entries) e.key};
     final folders = {for (final e in entries) e.pageDirPath};
     for (final folder in folders) {
-      final shared = downloadList.any(
+      // one still queued there (a part downloading) shares it too: the
+      // whole folder's delete would stop it (review 2 item 14)
+      final shared = [...downloadList, ...waitDownloadQueue].any(
         (e) => e.pageDirPath == folder && !keys.contains(e.key),
       );
       if (!shared) {

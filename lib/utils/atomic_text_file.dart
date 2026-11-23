@@ -39,6 +39,25 @@ Future<bool> writeBytesAtomic(
   replace: replace,
 );
 
+/// [writeBytesAtomic] for [chunks] written one after another (comments:
+/// one encoded body for every part, review 2 item 7; nothing joined in
+/// memory first).
+Future<bool> writeChunksAtomic(
+  File file,
+  List<List<int>> chunks, {
+  bool replace = true,
+}) => _writeAtomic(file, (part) async {
+  final raf = await part.open(mode: FileMode.write);
+  try {
+    for (final chunk in chunks) {
+      await raf.writeFrom(chunk);
+    }
+    await raf.flush();
+  } finally {
+    await raf.close();
+  }
+}, replace: replace);
+
 Future<bool> _writeAtomic(
   File file,
   Future<void> Function(File part) write, {

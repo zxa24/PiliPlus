@@ -17,6 +17,7 @@ import 'package:PiliPlus/models_new/video/video_play_info/subtitle.dart';
 import 'package:PiliPlus/pages/video/reply/local_comments.dart';
 import 'package:PiliPlus/services/asr/asr_service.dart';
 import 'package:PiliPlus/services/asr/transcript_files.dart';
+import 'package:PiliPlus/services/download/comment_files.dart';
 import 'package:PiliPlus/services/download/download_progress.dart';
 import 'package:PiliPlus/services/download/download_sync.dart';
 import 'package:PiliPlus/services/download/preview_sheet.dart';
@@ -26,6 +27,7 @@ import 'package:PiliPlus/utils/atomic_text_file.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/wbi_sign.dart';
+import 'package:collection/collection.dart' show IterableExtension;
 import 'package:crypto/crypto.dart' show md5;
 import 'package:dio/dio.dart' show DioException, Options, ResponseType;
 import 'package:fixnum/fixnum.dart';
@@ -178,14 +180,20 @@ abstract final class DownloadExtras {
     return written;
   }
 
-  /// Writes [infoName] (the record's shareable copy) into [folder]; a
-  /// failure is let go. The absolute paths of this device (they hold the
-  /// account / user name) are left out: the reader ([LocalPlayer]) resolves
-  /// the video file locally anyway.
+  /// Writes [infoName] (the record's shareable copy) into [folder]. The
+  /// absolute paths of this device (they hold the account / user name) are
+  /// left out: the reader ([LocalPlayer]) resolves the video file locally
+  /// anyway. A 合集 only inferred is not in it ([toJson] leaves it out).
+  ///
+  /// A failure is let go, but marked on [entry]
+  /// ([BiliDownloadEntryInfo.infoUnwritten]: the next sync writes it
+  /// again); [strict] (a sync's) throws it as well, so it is counted
+  /// (review 2 item 4).
   static Future<void> writeInfo(
     BiliDownloadEntryInfo entry,
-    String folder,
-  ) async {
+    String folder, {
+    bool strict = false,
+  }) async {
     try {
       final info = entry.toJson()
         ..remove('merged_path')
@@ -196,7 +204,11 @@ abstract final class DownloadExtras {
         File(path.join(folder, infoName)),
         const JsonEncoder.withIndent(' ').convert(info),
       );
-    } catch (_) {}
+      entry.infoUnwritten = false;
+    } catch (_) {
+      entry.infoUnwritten = true;
+      if (strict) rethrow;
+    }
   }
 
   /// The 合集 [view] (the video's answer) puts [entry] in, set on it
@@ -209,7 +221,7 @@ abstract final class DownloadExtras {
       view['ugc_season'],
       entry.avid,
     );
-    if (season != null) entry.ugcSeason = season;
+    if (season != null) entry.setSeason(season);
     return season;
   }
 
@@ -394,11 +406,14 @@ abstract final class DownloadExtras {
       progress: progress,
     );
     check();
-    await writeTextAtomic(
+    // encoded off the UI thread (review 2 item 7)
+    final encoded = await CommentFiles.encode(
+      commentsJson(entry, items, partial: partial),
+    );
+    check();
+    await writeChunksAtomic(
       File(path.join(folder, '$base$commentsSuffix')),
-      const JsonEncoder.withIndent(' ').convert(
-        commentsJson(entry, items, partial: partial),
-      ),
+      encoded.chunks(entry.showTitle),
     );
     return '${items.length} comments, $images images${partial ? ', partial' : ''}';
   }
@@ -505,12 +520,18 @@ abstract final class DownloadExtras {
       cancelled: cancelled,
       stopAtWall: strict,
     );
+    // before every request from here on (replies included): an image's wall
+    // stops the fetch at once (review 2 item 5)
+    void guard() {
+      check();
+      if (images.walled) throw const SyncWall('HTTP 412 (comment image)');
+    }
+
     final List<Map<String, Object?>> items;
     try {
       final pending = <Future<Map<String, Object?>>>[];
       for (final (i, root) in roots.indexed) {
-        check();
-        if (images.walled) break;
+        guard();
         progress?.extras(DownloadProgress.stepComments, i, roots.length);
         var replies = root.replies.toList();
         final wanted = math.min(maxReplies, root.count.toInt());
@@ -519,7 +540,7 @@ abstract final class DownloadExtras {
             oid,
             root.id.toInt(),
             wanted,
-            check,
+            guard,
             strict: strict,
           );
           if (!fetched.complete) partial = true;
@@ -532,10 +553,14 @@ abstract final class DownloadExtras {
         pending.add(_withReplies(root, replies.take(maxReplies), images));
       }
       items = await Future.wait(pending);
-    } finally {
+    } catch (_) {
       // a cancelled export leaves nothing being written into the folder
       await images.settled();
+      // a wall met anywhere wins over whatever else went wrong meanwhile
+      if (images.walled) throw const SyncWall('HTTP 412 (comment image)');
+      rethrow;
     }
+    await images.settled();
     if (images.walled) throw const SyncWall('HTTP 412 (comment image)');
     return (items: items, images: images.saved, partial: partial);
   }
@@ -575,46 +600,13 @@ abstract final class DownloadExtras {
     return null;
   }
 
-  /// A comments file as a sync merges it (review 1, item 1): format 2, or
-  /// format 1 (the plain words, no `pb`), every comment and reply with its
-  /// rpid. Throws when [file] cannot be read whole that way (unreadable,
-  /// not JSON, another format, a comment without its rpid): that part's
-  /// file is then left as it is, not written over by a merge without it.
+  /// A comments file as a sync merges it ([CommentFiles.readForMerge]).
   static ({
     List<Map<String, Object?>> comments,
     DateTime? fetchedAt,
     DateTime? firstFetchedAt,
   })
-  readCommentsForMerge(File file) {
-    final json = jsonDecode(file.readAsStringSync());
-    if (json is! Map ||
-        !const {
-          'librepili-comments-1',
-          'librepili-comments-2',
-        }.contains(json['format']) ||
-        json['comments'] is! List) {
-      throw FormatException('not a comments file: ${file.path}');
-    }
-    bool identified(Object? list) =>
-        list is List &&
-        list.every(
-          (c) =>
-              c is Map &&
-              c['rpid'] is int &&
-              (c['replies'] == null || identified(c['replies'])),
-        );
-    if (!identified(json['comments'])) {
-      throw FormatException('a comment without its rpid: ${file.path}');
-    }
-    return (
-      comments: [
-        for (final c in json['comments'] as List)
-          (c as Map).cast<String, Object?>(),
-      ],
-      fetchedAt: DateTime.tryParse('${json['fetchedAt']}'),
-      firstFetchedAt: DateTime.tryParse('${json['firstFetchedAt']}'),
-    );
-  }
+  readCommentsForMerge(File file) => CommentFiles.readForMerge(file);
 
   /// Copies the comments another part of [entry]'s video saved within
   /// [recentComments] (the newest whole one: not a `partial` list), and the
@@ -622,6 +614,10 @@ abstract final class DownloadExtras {
   /// [base]'s. Returns the file copied; null when there was none, or when
   /// an image it points at is not there to copy (nothing but images
   /// written then: the comments are asked for instead, review 1 item 4).
+  ///
+  /// Which one is chosen from the files' heads alone ([CommentFiles.head]);
+  /// only that one is read whole, off the UI thread (review 2 item 7: an
+  /// 82-part video read every sibling's whole file for each part).
   static Future<String?> copyRecentComments(
     BiliDownloadEntryInfo entry,
     String folder,
@@ -629,88 +625,110 @@ abstract final class DownloadExtras {
     void Function()? check,
   }) async {
     final now = DateTime.now();
-    File? best;
-    Map<String, dynamic>? bestJson;
-    DateTime? bestAt;
+    final candidates = <({File file, DateTime at})>[];
+    final seen = <String>{};
     for (final sibling
         in siblingsOf?.call(entry) ?? const <BiliDownloadEntryInfo>[]) {
       if (sibling.avid != entry.avid || sibling.key == entry.key) continue;
       final file = commentsFileOf(sibling);
-      if (file == null || !file.existsSync()) continue;
-      if (path.equals(file.parent.path, folder)) continue;
-      final json = readComments(file);
-      final at = DateTime.tryParse('${json?['fetchedAt']}');
-      if (json == null ||
-          json['partial'] == true ||
+      if (file == null || path.equals(file.parent.path, folder)) continue;
+      final head = CommentFiles.head(file);
+      final at = head?.fetchedAt;
+      if (head == null ||
+          head.format != 'librepili-comments-2' ||
+          head.partial ||
           at == null ||
           now.difference(at) > recentComments) {
         continue;
       }
-      if (bestAt == null || at.isAfter(bestAt)) {
-        best = file;
-        bestJson = json;
-        bestAt = at;
+      // copies of one file: one is enough
+      if (!seen.add(head.sameAs ?? file.path)) continue;
+      candidates.add((file: file, at: at));
+    }
+    candidates.sort((a, b) => b.at.compareTo(a.at));
+    for (final (:file, at: _) in candidates) {
+      final encoded = await CommentFiles.reencode(file.path);
+      // not one after all (changed meanwhile): the next
+      if (encoded == null) continue;
+      try {
+        await writeEncodedComments(
+          encoded,
+          from: [file.parent.path],
+          folder: folder,
+          base: base,
+          title: entry.showTitle,
+          check: check,
+          requireAll: true,
+        );
+      } on MissingCommentImage catch (e) {
+        if (kDebugMode) debugPrint('comments not copied: $e');
+        return null;
       }
+      return file.path;
     }
-    if (best == null) return null;
-    try {
-      await writeComments(
-        bestJson!,
-        from: [best.parent.path],
-        folder: folder,
-        base: base,
-        title: entry.showTitle,
-        check: check,
-        requireAll: true,
-      );
-    } on MissingCommentImage catch (e) {
-      if (kDebugMode) debugPrint('comments not copied: $e');
-      return null;
-    }
-    return best.path;
+    return null;
   }
 
-  /// Writes [json] as [base]'s comments in [folder], [title] its own: the
-  /// image files it points at that [folder] lacks are copied over first,
-  /// each from the first of the folders [from] that has it; then the file,
-  /// whole or not at all. [requireAll] (a copy's): one that none of [from]
-  /// has throws [MissingCommentImage] before the file is written (a sync
-  /// passes over such: old ones gone missing before it).
-  static Future<void> writeComments(
-    Map<String, Object?> json, {
+  /// [encoded] written as [base]'s comments in [folder], [title] its own:
+  /// the image files it points at that [folder] lacks are copied over
+  /// first, each from the first of the folders [from] that has it; then
+  /// the file, whole or not at all. [requireAll] (a copy's): one that none
+  /// of [from] has throws [MissingCommentImage] before the file is written
+  /// (a sync passes over such: old ones gone missing before it).
+  ///
+  /// The folders are listed once each, not asked file by file (review 2
+  /// item 7: thousands of images times 82 parts); [listings] keeps them
+  /// for the parts of one sync.
+  static Future<void> writeEncodedComments(
+    EncodedComments encoded, {
     required List<String> from,
     required String folder,
     required String base,
     required String title,
     void Function()? check,
     bool requireAll = false,
+    Map<String, Set<String>>? listings,
   }) async {
-    final files = DownloadSync.referencedFiles(
-      (json['comments'] as List).whereType<Map>(),
-    );
-    for (final rel in files) {
+    listings ??= {};
+    // the names in <dir>/comments_images, listed once per folder
+    Set<String> listed(String dir) =>
+        listings![path.normalize(dir)] ??= _imageNames(dir);
+    final mine = listed(folder);
+    final sources = [
+      for (final dir in from)
+        if (!path.equals(dir, folder)) dir,
+    ];
+    for (final rel in encoded.files) {
       final dst = LocalComments.inside(folder, rel);
       if (dst == null) continue;
-      final target = File(dst);
-      if (target.existsSync()) continue;
-      final src = from
-          .where((dir) => !path.equals(dir, folder))
-          .map((dir) => LocalComments.inside(dir, rel))
-          .firstWhere(
-            (f) => f != null && File(f).existsSync(),
-            orElse: () => null,
-          );
+      final parts = path.split(path.normalize(rel));
+      // under comments_images, as written: found in the listings;
+      // anything else is asked for file by file
+      final name = parts.length == 2 && parts.first == CommentImages.dirName
+          ? parts.last
+          : null;
+      bool has(String dir) {
+        if (name != null) return listed(dir).contains(name);
+        final f = LocalComments.inside(dir, rel);
+        return f != null && File(f).existsSync();
+      }
+
+      if (has(folder)) continue;
+      final srcDir = sources.firstWhereOrNull(has);
+      final src = srcDir == null ? null : LocalComments.inside(srcDir, rel);
       if (src == null) {
         if (requireAll) throw MissingCommentImage(rel);
         continue;
       }
       check?.call();
+      final target = File(dst);
       // not recursive above it: the video's folder must be there
       await target.parent.create();
       final part = '$dst.part';
       try {
         await File(src).copy(part);
         await File(part).rename(dst);
+        if (name != null) mine.add(name);
       } on FileSystemException catch (e) {
         try {
           await File(part).delete();
@@ -723,10 +741,23 @@ abstract final class DownloadExtras {
       }
     }
     check?.call();
-    await writeTextAtomic(
+    await writeChunksAtomic(
       File(path.join(folder, '$base$commentsSuffix')),
-      const JsonEncoder.withIndent(' ').convert({...json, 'title': title}),
+      encoded.chunks(title),
     );
+  }
+
+  static Set<String> _imageNames(String dir) {
+    try {
+      return {
+        for (final e in Directory(
+          path.join(dir, CommentImages.dirName),
+        ).listSync())
+          if (e is File) path.basename(e.path),
+      };
+    } on FileSystemException {
+      return {};
+    }
   }
 
   static Future<Map<String, Object?>> _withReplies(
