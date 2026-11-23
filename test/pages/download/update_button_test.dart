@@ -1,9 +1,9 @@
-// LibrePili: the multi-select 「更新」 (bilibili's danmaku fetched again) on
-// the cache, search and group pages (stage-2 plan §3.2, p1w#4): hidden
-// while what is selected holds no bilibili entry, shown when one is in it
-// and — as before stage 2 — when nothing is selected yet. The three pages
-// put their button in DanmakuUpdateAction; this follows it as the
-// selection changes.
+// LibrePili: the multi-select 「同步」 (「同步弹幕和评论」, feature-logs/
+// download-sync design §1.1; 「更新」, the danmaku only, before it) on the
+// cache, search and group pages (stage-2 plan §3.2, p1w#4): hidden while
+// what is selected holds no bilibili entry, shown when one is in it and —
+// as before stage 2 — when nothing is selected yet. The three pages put
+// their button in SyncAction; this follows it as the selection changes.
 import 'dart:io';
 
 import 'package:PiliPlus/models_new/download/download_entry.dart';
@@ -35,10 +35,10 @@ void main() {
   final yt = ytEntry(Directory('download'));
 
   test('the rule', () {
-    expect(showDanmakuUpdate(const []), isTrue);
-    expect(showDanmakuUpdate([bili]), isTrue);
-    expect(showDanmakuUpdate([yt, bili]), isTrue);
-    expect(showDanmakuUpdate([yt]), isFalse);
+    expect(showSyncAction(const []), isTrue);
+    expect(showSyncAction([bili]), isTrue);
+    expect(showSyncAction([yt, bili]), isTrue);
+    expect(showSyncAction([yt]), isFalse);
   });
 
   testWidgets('follows the selection', (tester) async {
@@ -49,17 +49,17 @@ void main() {
         home: Scaffold(
           appBar: AppBar(
             actions: [
-              DanmakuUpdateAction(
+              SyncAction(
                 ctr: select,
                 checked: () => checked,
-                child: TextButton(onPressed: () {}, child: const Text('更新')),
+                child: TextButton(onPressed: () {}, child: const Text('同步')),
               ),
             ],
           ),
         ),
       ),
     );
-    final button = find.text('更新');
+    final button = find.text('同步');
     // nothing selected yet: as before
     expect(button, findsOneWidget);
 

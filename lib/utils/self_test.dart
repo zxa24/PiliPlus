@@ -21,7 +21,7 @@ import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:PiliPlus/grpc/dm.dart';
 import 'package:PiliPlus/grpc/bilibili/community/service/dm/v1.pb.dart'
-    show SubtitleType;
+    show DmSegMobileReply, SubtitleType;
 import 'package:PiliPlus/http/api.dart';
 import 'package:PiliPlus/http/init.dart';
 import 'package:PiliPlus/pages/scan/view.dart';
@@ -63,6 +63,7 @@ import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
 import 'package:PiliPlus/models_new/member/search_archive/data.dart';
 import 'package:PiliPlus/models_new/space/space_archive/data.dart';
 import 'package:PiliPlus/models_new/video/video_detail/data.dart';
+import 'package:PiliPlus/models_new/video/video_detail/section.dart';
 import 'package:PiliPlus/models/common/video/video_type.dart';
 import 'package:PiliPlus/models/video/play/url.dart';
 import 'package:PiliPlus/models_new/video/video_play_info/subtitle.dart'
@@ -87,6 +88,8 @@ import 'package:PiliPlus/pages/local/favs.dart';
 import 'package:PiliPlus/pages/local/feed.dart';
 import 'package:PiliPlus/pages/local/view.dart';
 import 'package:PiliPlus/pages/video/controller.dart';
+import 'package:PiliPlus/pages/video/download_panel/view.dart'
+    show seasonRecordOf;
 import 'package:PiliPlus/pages/video/introduction/local/controller.dart';
 import 'package:PiliPlus/pages/video/reply/widgets/reply_item_grpc.dart';
 import 'package:PiliPlus/pages/youtube/comments/yt_comment_pane.dart'
@@ -109,6 +112,7 @@ import 'package:PiliPlus/plugin/pl_player/utils/danmaku_options.dart';
 import 'package:PiliPlus/services/debug_overlay.dart';
 import 'package:PiliPlus/services/download/download_extras.dart';
 import 'package:PiliPlus/services/download/download_service.dart';
+import 'package:PiliPlus/services/download/download_sync.dart';
 import 'package:PiliPlus/services/download/download_transcripts.dart';
 import 'package:PiliPlus/services/download/preview_sheet.dart';
 import 'package:PiliPlus/pages/history/local.dart';
@@ -225,6 +229,7 @@ import 'package:PiliPlus/services/parallel_fetch.dart';
 
 part 'self_test_yt_download.dart';
 part 'self_test_yt_extras.dart';
+part 'self_test_download_sync.dart';
 
 /// Command-line self test (LibrePili), for scripted checks of a real build:
 ///
@@ -1178,6 +1183,26 @@ abstract final class SelfTest {
       await scenario(
         'download',
         () => _download(bvid, qn, keep: args.contains('--keep')),
+      );
+    }
+    // every part of a video, kept, no deadline (a long multi-part video
+    // downloaded by a separate instance; user 2026-11-22 「你再开一个实例下载」)
+    if (_arg(args, '--download-all') case final bvid?) {
+      final qn = int.tryParse(_arg(args, '--qn') ?? '') ?? 80;
+      if (args.contains('--no-comments')) {
+        await GStorage.setting.put(SettingBoxKey.dlSaveComments, false);
+      }
+      await scenario('downloadAll', () => _downloadAll(bvid, qn));
+    }
+    // 「同步弹幕和评论」 (feature-logs/download-sync design §8)
+    if (_arg(args, '--download-sync-probe') case final bvid?) {
+      await scenario('downloadSyncProbe', () => _DlSync.probe(bvid));
+    }
+    if (_arg(args, '--download-sync') case final bvid?) {
+      final qn = int.tryParse(_arg(args, '--qn') ?? '') ?? 16;
+      await scenario(
+        'downloadSync',
+        () => _DlSync.run(bvid, _arg(args, '--season'), qn),
       );
     }
     if (_arg(args, '--download-queue') case final first?) {
@@ -13371,7 +13396,7 @@ abstract final class SelfTest {
       result['searchHits'] = ctr.loadingState.value.data?.length;
       shots.add(await _shot('list_6_search'));
 
-      const menuItems = ['删除', '更新弹幕'];
+      const menuItems = ['删除', '同步弹幕和评论'];
       result['pass'] =
           shots.length == 6 &&
           shots.every((s) => s != null && !s.startsWith('failed')) &&
@@ -13393,6 +13418,102 @@ abstract final class SelfTest {
         await root.delete(recursive: true);
       } catch (_) {}
     }
+  }
+
+  /// Queues every part of [bvid] at [qn] and waits, without a deadline,
+  /// until each is complete with its extras saved, or nothing has moved
+  /// for 30 minutes. Keeps everything; reports each part's state.
+  static Future<Map<String, dynamic>> _downloadAll(String bvid, int qn) async {
+    final service = Get.find<DownloadService>();
+    await service.waitForInitialization;
+    final res = await VideoHttp.videoIntro(bvid: bvid);
+    if (res is! Success<VideoDetailData>) {
+      return {'pass': false, 'error': 'videoIntro failed: $res'};
+    }
+    final detail = res.response;
+    final pages = detail.pages!;
+    final cids = {for (final p in pages) p.cid!};
+    final quality = VideoQuality.fromCode(qn);
+    for (final page in pages) {
+      service.downloadVideo(page, detail, null, quality);
+    }
+
+    List<BiliDownloadEntryInfo> ours() =>
+        [
+              ...service.waitDownloadQueue,
+              ...service.extrasQueue,
+              ...service.downloadList,
+            ]
+            .whereType<BiliDownloadEntryInfo>()
+            .where((e) => cids.contains(e.cid))
+            .toList();
+    bool finished(BiliDownloadEntryInfo e) =>
+        e.isCompleted && !e.extrasPending && !service.isSavingExtras(e);
+    Map<String, int> counts() {
+      final out = <String, int>{};
+      final seen = <int>{};
+      for (final e in ours()) {
+        if (!seen.add(e.cid)) continue;
+        final k = finished(e) ? 'done' : e.status.name;
+        out[k] = (out[k] ?? 0) + 1;
+      }
+      return out;
+    }
+
+    _progress = () => {
+      'parts': cids.length,
+      'counts': counts(),
+      'current': switch (service.curDownload.value) {
+        final BiliDownloadEntryInfo e when cids.contains(e.cid) => {
+          'page': e.pageData?.page,
+          'status': e.status.name,
+          'progress': (e.progress.value * 1000).round() / 10,
+        },
+        _ => null,
+      },
+      'lastError': service.lastError,
+    };
+    var lastKey = '';
+    var lastMove = DateTime.now();
+    while (true) {
+      await Future.delayed(const Duration(seconds: 10));
+      final entries = ours();
+      final done = {for (final e in entries) if (finished(e)) e.cid};
+      if (done.length == cids.length) break;
+      final cur = service.curDownload.value;
+      final key =
+          '${done.length} ${cur?.key} ${cur?.progress.value} '
+          '${entries.map((e) => e.status.name).join(',')}';
+      if (key != lastKey) {
+        lastKey = key;
+        lastMove = DateTime.now();
+      } else if (DateTime.now().difference(lastMove) >
+          const Duration(minutes: 30)) {
+        break;
+      }
+    }
+    final entries = ours();
+    final parts = [
+      for (final p in pages)
+        if (entries.firstWhereOrNull((e) => e.cid == p.cid) case final e?)
+          {
+            'page': p.page,
+            'state': finished(e) ? 'done' : e.status.name,
+            'quality': e.qualityLabel,
+            'folder': e.entryDirPath,
+          }
+        else
+          {'page': p.page, 'state': 'missing'},
+    ];
+    final allDone = parts.every((p) => p['state'] == 'done');
+    return {
+      'pass': allDone,
+      'bvid': bvid,
+      'title': detail.title,
+      'counts': counts(),
+      'lastError': service.lastError,
+      'parts': parts,
+    };
   }
 
   static Future<Map<String, dynamic>> _download(

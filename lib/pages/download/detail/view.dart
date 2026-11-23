@@ -5,7 +5,7 @@ import 'package:PiliPlus/common/widgets/flutter/pop_scope.dart';
 import 'package:PiliPlus/common/widgets/loading_widget/http_error.dart';
 import 'package:PiliPlus/common/widgets/scaffold/simple_scaffold.dart';
 import 'package:PiliPlus/common/widgets/view_sliver_safe_area.dart';
-import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
+import 'package:PiliPlus/models_new/download/download_entry.dart';
 import 'package:PiliPlus/pages/common/multi_select/base.dart'
     show BaseMultiSelectMixin;
 import 'package:PiliPlus/pages/download/controller.dart';
@@ -69,13 +69,47 @@ class _DownloadDetailPageState extends State<DownloadDetailPage>
     super.dispose();
   }
 
+  /// The group shown: [DownloadDetailPage.pageId] at first, then the one
+  /// its entries are in — a sync can move them to another (an old video's
+  /// parts into their 合集, review 1 item 9).
+  late String _pageId = widget.pageId;
+
+  /// The keys of the entries shown, to find them again.
+  final _keys = <DownloadKey>{};
+
+  /// The title of the group shown: it follows the group (review 3 item 8).
+  late final _title = RxString(widget.title);
+
   void _loadList() {
-    final list =
-        _controller.pages
-            .firstWhereOrNull((e) => e.pageId == widget.pageId)
-            ?.entries
-          ?..sort((a, b) => a.sortKey.compareTo(b.sortKey));
-    if (list != null) {
+    final pages = _controller.pages;
+    final page =
+        pages.firstWhereOrNull((e) => e.pageId == _pageId) ??
+        pages.firstWhereOrNull(
+          (e) => e.entries.any((entry) => _keys.contains(entry.key)),
+        );
+    final list = page?.entries?..sort((a, b) => a.sortKey.compareTo(b.sortKey));
+    if (page != null && list != null) {
+      _pageId = page.pageId;
+      _title.value = page.title;
+      // the selection is carried over by key: the items are new objects
+      if (enableMultiSelect.value) {
+        final checked = {
+          for (final e in _downloadItems)
+            if (e.checked) e.key,
+        };
+        var count = 0;
+        for (final e in list) {
+          if (checked.contains(e.key)) {
+            e.checked = true;
+            count++;
+          }
+        }
+        rxCount.value = count;
+        if (count == 0) enableMultiSelect.value = false;
+      }
+      _keys
+        ..clear()
+        ..addAll(list.map((e) => e.key));
       _downloadItems.value = list;
     } else {
       _downloadItems.clear();
@@ -98,41 +132,33 @@ class _DownloadDetailPageState extends State<DownloadDetailPage>
           appBar: MultiSelectAppBarWidget(
             ctr: this,
             actions: [
-              DanmakuUpdateAction(
+              SyncAction(
                 ctr: this,
                 checked: () => allChecked,
-                child: TextButton(
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  onPressed: () async {
-                    // bilibili's own
-                    final futures = allChecked
-                        .whereType<BiliDownloadEntryInfo>()
-                        .map(
-                          (e) => _downloadService.downloadDanmaku(
-                            entry: e,
-                            isUpdate: true,
-                          ),
-                        )
-                        .toList();
-                    handleSelect();
-                    final res = await Future.wait(futures);
-                    if (res.every((e) => e)) {
-                      SmartDialog.showToast('更新成功');
-                    } else {
-                      SmartDialog.showToast('更新失败');
-                    }
-                  },
-                  child: Text(
-                    '更新',
-                    style: TextStyle(color: colorScheme.onSurface),
+                child: Tooltip(
+                  message: DownloadService.syncLabel,
+                  child: TextButton(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: () {
+                      final entries = allChecked.toList()
+                        ..sort(
+                          (a, b) => a.sortKey.compareTo(b.sortKey),
+                        );
+                      handleSelect();
+                      _downloadService.syncEntries(entries);
+                    },
+                    child: Text(
+                      DownloadService.syncShortLabel,
+                      style: TextStyle(color: colorScheme.onSurface),
+                    ),
                   ),
                 ),
               ),
             ],
             child: AppBar(
-              title: Text(widget.title),
+              title: Text(_title.value),
               actions: [
                 IconButton(
                   tooltip: '多选',
@@ -166,8 +192,11 @@ class _DownloadDetailPageState extends State<DownloadDetailPage>
                           onDelete: (deleteExported) async {
                             if (_downloadItems.length == 1) {
                               await _closeSub();
-                              await _downloadService.deletePage(
-                                pageDirPath: entry.pageDirPath,
+                              // only what is shown: its page folder may hold
+                              // a part listed in another group (review 1
+                              // item 2)
+                              await _downloadService.deleteGroup(
+                                [entry],
                                 deleteExported: deleteExported,
                               );
                               if (mounted) {
@@ -216,14 +245,17 @@ class _DownloadDetailPageState extends State<DownloadDetailPage>
       // one group: one platform
       if (allChecked.isNotEmpty)
         _downloadService.platformOf(allChecked.first).onDeleted(allChecked),
-      for (final entry in allChecked)
-        _downloadService.deleteDownload(
-          entry: entry,
-          removeList: true,
-          refresh: false,
-          deleteExported: deleteExported,
-        ),
     ]);
+    // one after another: each looks at the page folder its entry leaves,
+    // the last one removes it (download-sync review 4 item 9)
+    for (final entry in allChecked) {
+      await _downloadService.deleteDownload(
+        entry: entry,
+        removeList: true,
+        refresh: false,
+        deleteExported: deleteExported,
+      );
+    }
     _downloadService.flagNotifier.refresh();
     if (isDeleteAll) {
       SmartDialog.dismiss();

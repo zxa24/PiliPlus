@@ -1,7 +1,7 @@
 import 'dart:convert';
 
 import 'package:PiliPlus/grpc/bilibili/main/community/reply/v1.pb.dart'
-    show ReplyInfo;
+    show Content, Member, ReplyInfo;
 import 'package:fixnum/fixnum.dart';
 import 'package:path/path.dart' as path;
 
@@ -28,22 +28,32 @@ class LocalComments {
     required this.comments,
     required this.upMid,
     required this.fetchedAt,
+    this.firstFetchedAt,
   });
 
   final List<LocalComment> comments;
   final Int64? upMid;
   final DateTime? fetchedAt;
 
-  /// Null for a file of format 1, which has the plain words only.
+  /// When the first of them were saved, for a file a sync has merged into
+  /// since (feature-logs/download-sync design §3.2); null for one saved
+  /// once.
+  final DateTime? firstFetchedAt;
+
+  /// Null for a file of format 1, which has the plain words only. A file a
+  /// sync merged a format-1 file into (feature-logs/download-sync, review 1
+  /// item 1) has some of each: those without `pb` are shown from their
+  /// plain words ([_plain]).
   static LocalComments? parse(Map<String, dynamic> json, String dir) {
     final list = (json['comments'] as List?)?.cast<Map>() ?? const [];
-    if (list.isEmpty || list.any((c) => c['pb'] is! String)) return null;
+    if (list.isEmpty || !list.any((c) => c['pb'] is String)) return null;
+    ReplyInfo of(Map c) => c['pb'] is String ? _restore(c, dir) : _plain(c);
     return LocalComments(
       comments: [
         for (final c in list)
-          LocalComment(_restore(c, dir), [
+          LocalComment(of(c), [
             for (final r in ((c['replies'] as List?) ?? const []).cast<Map>())
-              if (r['pb'] is String) _restore(r, dir),
+              of(r),
           ]),
       ],
       upMid: switch (json['upMid']) {
@@ -51,6 +61,22 @@ class LocalComments {
         _ => null,
       },
       fetchedAt: DateTime.tryParse('${json['fetchedAt']}'),
+      firstFetchedAt: DateTime.tryParse('${json['firstFetchedAt']}'),
+    );
+  }
+
+  /// A comment saved without `pb` (format 1), from its plain words; no
+  /// images (format 1 saved none).
+  static ReplyInfo _plain(Map c) {
+    Int64 n(Object? v) => Int64(v is int ? v : 0);
+    return ReplyInfo(
+      id: n(c['rpid']),
+      mid: n(c['mid']),
+      ctime: n(c['ctime']),
+      like: n(c['like']),
+      count: n(c['replyCount']),
+      member: Member(mid: n(c['mid']), name: '${c['uname'] ?? ''}'),
+      content: Content(message: '${c['content'] ?? ''}'),
     );
   }
 

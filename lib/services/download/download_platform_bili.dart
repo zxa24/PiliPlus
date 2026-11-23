@@ -38,17 +38,35 @@ final class _BiliPlatform implements DownloadPlatform {
   /// size change and at the completion point, so a truncated file would
   /// hide the whole (possibly finished) download from the list. Only called
   /// from [DownloadService._saveEntry], which keeps the writes apart.
+  ///
+  /// Written over the record on disk ([BiliDownloadEntryInfo.toJsonOver],
+  /// review 2 item 6): the keys of another client stay.
   @override
   Future<void> save(DownloadEntry entry) async {
     // deleted meanwhile (a save queued before the delete): not made again
     if (!Directory(entry.entryDirPath).existsSync()) return;
+    entry as BiliDownloadEntryInfo;
     final entryJsonFile = File(path.join(entry.entryDirPath, recordFile));
     final tmp = File('${entryJsonFile.path}.tmp');
+    final changes = entry.recordChanges;
     await tmp.writeAsString(
-      jsonEncode((entry as BiliDownloadEntryInfo).toJson()),
+      jsonEncode(entry.toJsonOver(readRecord(entryJsonFile))),
       flush: true,
     );
     await _replaceWith(tmp, entryJsonFile.path);
+    // what it held when written is on disk now (review 2 item 4)
+    entry.recordSaved = changes;
+  }
+
+  /// [file] as a JSON object; null when it is not there or not one.
+  static Map<String, dynamic>? readRecord(File file) {
+    try {
+      if (jsonDecode(file.readAsStringSync())
+          case final Map<String, dynamic> json) {
+        return json;
+      }
+    } catch (_) {}
+    return null;
   }
 
   /// Renames [tmp] over [target], again a few times (about 1.5 s in all)
@@ -69,8 +87,8 @@ final class _BiliPlatform implements DownloadPlatform {
     }
   }
 
-  /// The danmaku: the service's [DownloadService.downloadDanmaku], also
-  /// 「更新弹幕」's, which reports its own status and progress.
+  /// The danmaku: the service's [DownloadService.downloadDanmaku], which
+  /// reports its own status and progress.
   @override
   Future<void> prepare(DownloadEntry entry, DownloadReport report) =>
       _service.downloadDanmaku(entry: entry as BiliDownloadEntryInfo);
@@ -284,6 +302,9 @@ final class _BiliPlatform implements DownloadPlatform {
     bool showTitle,
   ) {
     entry as BiliDownloadEntryInfo;
+    // a 合集's page holds several videos: each with its own title, its part
+    // below it (review 2 item 8: parts named alike told apart)
+    showTitle |= entry.ep == null && entry.season != null;
     return (
       first: (
         text: showTitle ? entry.title : entry.showTitle,
@@ -326,43 +347,24 @@ final class _BiliPlatform implements DownloadPlatform {
     );
   }
 
+  /// 「同步弹幕和评论」 (feature-logs/download-sync design §1.1 4A): the
+  /// service reports how it went.
   @override
   List<DownloadMenuItem> menu(DownloadEntry entry) => [
     (
-      label: '更新弹幕',
-      onTap: () async {
-        final res = await _service.downloadDanmaku(
-          entry: entry as BiliDownloadEntryInfo,
-          isUpdate: true,
-        );
-        if (res) {
-          SmartDialog.showToast('更新成功');
-        } else {
-          SmartDialog.showToast('更新失败');
-        }
-      },
+      label: DownloadService.syncLabel,
+      onTap: () => _service.syncEntries([entry]),
     ),
   ];
 
+  /// The same for the group's entries, in its order, one after another.
   @override
   List<DownloadMenuItem> groupMenu(List<DownloadEntry> entries) => [
     (
-      label: '更新弹幕',
-      onTap: () async {
-        final res = await Future.wait(
-          entries.map(
-            (e) => _service.downloadDanmaku(
-              entry: e as BiliDownloadEntryInfo,
-              isUpdate: true,
-            ),
-          ),
-        );
-        if (res.every((e) => e)) {
-          SmartDialog.showToast('更新成功');
-        } else {
-          SmartDialog.showToast('更新失败');
-        }
-      },
+      label: DownloadService.syncLabel,
+      onTap: () => _service.syncEntries(
+        [...entries]..sort((a, b) => a.sortKey.compareTo(b.sortKey)),
+      ),
     ),
   ];
 

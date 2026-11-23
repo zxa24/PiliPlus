@@ -104,6 +104,33 @@ void main() {
     expect(LocalComments.parse({'comments': []}, dir), isNull);
   });
 
+  test('a file a sync merged format 1 into: those without pb from their '
+      'plain words (download-sync review 1 item 1)', () {
+    final local = LocalComments.parse({
+      'format': 'librepili-comments-2',
+      'comments': [
+        {'rpid': 1, 'pb': pb(ReplyInfo(id: Int64(1)))},
+        {
+          'rpid': 7,
+          'mid': 3,
+          'uname': 'old',
+          'content': 'kept',
+          'like': 4,
+          'replyCount': 1,
+          'replies': [
+            {'rpid': 8, 'content': 're'},
+          ],
+        },
+      ],
+    }, dir)!;
+    final old = local.comments.last;
+    expect(old.root.id.toInt(), 7);
+    expect(old.root.member.name, 'old');
+    expect(old.root.content.message, 'kept');
+    expect(old.root.like.toInt(), 4);
+    expect(old.replies.single.content.message, 're');
+  });
+
   test('a path on the device is not a URL', () {
     expect(ImageUtils.isLocalFile(r'C:\Users\x\a.webp'), isTrue);
     expect(ImageUtils.isLocalFile('C:/Users/x/a.webp'), isTrue);

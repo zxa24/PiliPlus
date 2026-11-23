@@ -1,10 +1,11 @@
 // LibrePili: which folders are entry folders (stage-2 plan §3.2
 // `isEntryDir`; AC2 「五种目录 × 四处」). The list (`tmp: true`) reads all
-// four record files; the three guards that keep downloads apart from
-// exports (`tmp: false`: the old-export move, the merged-folder delete,
-// deletePage's foreign-folder branch) take `entry.json`,
-// `entry.librepili.json` and its `.tmp`, but not a bilibili
-// `entry.json.tmp` alone — as before stage 2.
+// four record files; the guards that keep downloads apart from exports
+// (`tmp: false`: the old-export move, the merged-folder delete) take
+// `entry.json`, `entry.librepili.json` and its `.tmp`, but not a bilibili
+// `entry.json.tmp` alone — as before stage 2. deletePage no longer looks
+// for record folders: it deletes only those of the entries listed
+// (download-sync review 3 item 1).
 import 'dart:io';
 
 import 'package:PiliPlus/models_new/download/yt_download_entry.dart';
@@ -156,8 +157,8 @@ void main() {
       );
 
       test(
-        'a page folder that is also an export: its download '
-        '${withRecord ? 'deleted, the export kept' : 'not there (control)'}',
+        'a page folder that is also an export: a record the list does not '
+        'hold ${withRecord ? 'kept' : '(none: control)'}, the export kept',
         () async {
           await h.start(entries: const []);
           final page = path.join(h.root.path, 'yt_$ytId');
@@ -168,9 +169,17 @@ void main() {
             ..writeAsBytesSync([0]);
           await h.service.deletePage(pageDirPath: page);
           expect(export.existsSync(), isTrue);
-          // the entry folder goes with its record; without one it is not a
-          // download and stays (as before)
-          expect(Directory(main).existsSync(), !withRecord);
+          // a delete takes only the folders of what the list holds
+          // (download-sync review 3 item 1): this record does not read, so
+          // it is not listed, and its folder stays, as one without a record
+          // does
+          expect(Directory(main).existsSync(), isTrue);
+          if (withRecord) {
+            expect(
+              File(path.join(main, YtDownloadEntry.recordFile)).existsSync(),
+              isTrue,
+            );
+          }
         },
       );
     }

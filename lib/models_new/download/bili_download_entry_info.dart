@@ -35,7 +35,9 @@ class BiliDownloadEntryInfo extends DownloadEntry {
   final int guessedTotalBytes;
   @override
   int totalTimeMilli;
-  final int danmakuCount;
+
+  /// LibrePili: a sync sets it to the danmaku saved (review 1, item 12).
+  int danmakuCount;
   @override
   final int timeUpdateStamp;
   final int timeCreateStamp;
@@ -51,6 +53,62 @@ class BiliDownloadEntryInfo extends DownloadEntry {
   final String? seasonId;
   final SourceInfo? source;
   EpInfo? ep;
+
+  /// LibrePili: the 合集 (ugc season) this video is an episode of, with its
+  /// place there (feature-logs/download-sync design §3.1); null for a video
+  /// outside one and for downloads made before it was recorded (a sync
+  /// fills it in). Under a key of its own: `season_id` is the bangumi
+  /// season's, to this app and to the other clients that read the record.
+  UgcSeasonRecord? ugcSeason;
+
+  /// LibrePili: the 合集 another part of the video has, taken when the list
+  /// was built (pages/download controller's `buildDownloadPages`) for a
+  /// record without [ugcSeason]: it groups and orders the entry ([season])
+  /// but is never written ([toJson], `librepili.json`); a sync puts it in
+  /// [ugcSeason] only once the video's own answer has it (review 2 item 3).
+  UgcSeasonRecord? inferredSeason;
+
+  /// [ugcSeason], or else [inferredSeason]: what the list groups by.
+  UgcSeasonRecord? get season => ugcSeason ?? inferredSeason;
+
+  /// LibrePili: changes this app made to the record in memory
+  /// ([recordChanges]: the 合集, the danmaku count) and how many of them a
+  /// save that succeeded has written ([recordSaved]): a sync saves again
+  /// until they are on disk (review 2 item 4, review 3 item 7). Not saved.
+  int recordChanges = 0;
+  int recordSaved = 0;
+  bool get recordUnsaved => recordChanges != recordSaved;
+
+  /// [ugcSeason] set to [record], counted unsaved when it changes.
+  void setSeason(UgcSeasonRecord record) {
+    if (record == ugcSeason) return;
+    ugcSeason = record;
+    recordChanges++;
+  }
+
+  /// [danmakuCount] set to [count], counted unsaved when it changes.
+  void setDanmakuCount(int count) {
+    if (count == danmakuCount) return;
+    danmakuCount = count;
+    recordChanges++;
+  }
+
+  /// LibrePili: `librepili.json` beside the video could not be written; a
+  /// sync writes it again (review 2 item 4). Not saved.
+  bool infoUnwritten = false;
+
+  /// What this app changed on [other] (the same download, another object:
+  /// the list read again meanwhile, review 2 item 13 / review 3 item 4):
+  /// its 合集, its danmaku count, and whether they and `librepili.json`
+  /// are on disk yet. This one's next save keeps them.
+  void takeRecordStateOf(BiliDownloadEntryInfo other) {
+    if (identical(other, this)) return;
+    ugcSeason = other.ugcSeason;
+    danmakuCount = other.danmakuCount;
+    recordChanges = other.recordChanges;
+    recordSaved = other.recordSaved;
+    infoUnwritten = other.infoUnwritten;
+  }
 
   /// Absolute path of the merged single-file video (audio + video), set once
   /// the downloaded DASH streams have been remuxed. Null for legacy entries
@@ -104,14 +162,33 @@ class BiliDownloadEntryInfo extends DownloadEntry {
 
   String get pageId => seasonId ?? avid.toString();
 
+  /// One 合集's episodes are one group (design §3.1): `ugcs_<id>` can be
+  /// neither a bangumi season (`seasonId`, a number) nor a video (its avid,
+  /// a number) nor a YouTube video (`yt_<id>`).
   @override
-  String get groupId => pageId;
+  String get groupId => switch (season) {
+    final season? when ep == null => UgcSeasonRecord.groupIdOf(season.id),
+    _ => pageId,
+  };
 
   @override
-  String get groupTitle => title;
+  String get groupTitle => switch (season) {
+    final season? when ep == null && season.title.isNotEmpty => season.title,
+    _ => title,
+  };
 
+  /// In a 合集: its order, then the part.
   @override
-  int get sortKey => ep?.sortIndex ?? pageData!.page;
+  int get sortKey {
+    final page = pageData?.page ?? 0;
+    return switch (season) {
+      final season? when ep == null => UgcSeasonRecord.sortKeyOf(
+        season.order,
+        page,
+      ),
+      _ => ep?.sortIndex ?? pageData!.page,
+    };
+  }
 
   /// The quality downloaded (not the one asked for).
   @override
@@ -234,6 +311,7 @@ class BiliDownloadEntryInfo extends DownloadEntry {
     this.mergedParts,
     this.extrasPending = false,
     this.transcriptPending = false,
+    this.ugcSeason,
   });
 
   factory BiliDownloadEntryInfo.fromJson(
@@ -277,6 +355,7 @@ class BiliDownloadEntryInfo extends DownloadEntry {
     mergedParts: (json['merged_parts'] as List?)?.whereType<String>().toList(),
     extrasPending: json['extras_pending'] as bool? ?? false,
     transcriptPending: json['transcript_pending'] as bool? ?? false,
+    ugcSeason: UgcSeasonRecord.tryParse(json[UgcSeasonRecord.jsonKey]),
   );
 
   Map<String, dynamic> toJson() => <String, dynamic>{
@@ -311,7 +390,179 @@ class BiliDownloadEntryInfo extends DownloadEntry {
     'merged_parts': ?mergedParts,
     if (extrasPending) 'extras_pending': true,
     if (transcriptPending) 'transcript_pending': true,
+    UgcSeasonRecord.jsonKey: ?ugcSeason?.toJson(),
   };
+
+  /// Every top-level key [toJson] can write: [toJsonOver] drops these from
+  /// the record on disk (one left out now, as `merged_path` of a video
+  /// moved, must not come back from there).
+  static const ownKeys = {
+    'media_type',
+    'has_dash_audio',
+    'is_completed',
+    'total_bytes',
+    'downloaded_bytes',
+    'title',
+    'type_tag',
+    'cover',
+    'video_quality',
+    'prefered_video_quality',
+    'quality_pithy_description',
+    'guessed_total_bytes',
+    'total_time_milli',
+    'danmaku_count',
+    'time_update_stamp',
+    'time_create_stamp',
+    'can_play_in_advance',
+    'interrupt_transform_temp_file',
+    'avid',
+    'spid',
+    'bvid',
+    'owner_id',
+    'owner_name',
+    'page_data',
+    'season_id',
+    'source',
+    'ep',
+    'merged_path',
+    'merged_parts',
+    'extras_pending',
+    'transcript_pending',
+    UgcSeasonRecord.jsonKey,
+  };
+
+  /// [toJson] over [disk], the record as it is on disk (review 2 item 6):
+  /// the keys this model does not know (another client's: PiliPlus, the
+  /// official app) are kept, after this model's own; so are the ones it
+  /// does not know inside `page_data`, `source` and `ep` (the official
+  /// app's objects), not inside this app's own `librepili_ugc_season`. A record without
+  /// such keys is written as [toJson] alone writes it.
+  Map<String, dynamic> toJsonOver(Map<String, dynamic>? disk) {
+    final out = toJson();
+    if (disk == null) return out;
+    // not `librepili_ugc_season`: this app's own, a field it leaves out
+    // there must not come back (review 3 item 12)
+    for (final key in const ['page_data', 'source', 'ep']) {
+      if ((disk[key], out[key]) case (final Map old, final Map now)) {
+        out[key] = {
+          ...now,
+          for (final MapEntry(key: sub, value: v) in old.entries)
+            if (!now.containsKey(sub)) sub: v,
+        };
+      }
+    }
+    for (final MapEntry(:key, :value) in disk.entries) {
+      if (!ownKeys.contains(key)) out[key] = value;
+    }
+    // a 合集 record this build cannot read (a later one's): kept as it is,
+    // not taken for none (review 5 item 8)
+    final record = disk[UgcSeasonRecord.jsonKey];
+    if (ugcSeason == null &&
+        record != null &&
+        UgcSeasonRecord.tryParse(record) == null) {
+      out[UgcSeasonRecord.jsonKey] = record;
+    }
+    return out;
+  }
+}
+
+/// LibrePili: a video's 合集 and its place there (feature-logs/download-sync
+/// design §3.1), as `entry.json` keeps it under [jsonKey].
+class UgcSeasonRecord {
+  const UgcSeasonRecord({
+    required this.id,
+    required this.title,
+    this.sectionId,
+    this.sectionTitle,
+    required this.order,
+  });
+
+  /// A key neither bilibili's own client nor PiliPlus writes.
+  static const jsonKey = 'librepili_ugc_season';
+
+  /// The 合集's id (`ugc_season.id`).
+  final int id;
+  final String title;
+  final int? sectionId;
+  final String? sectionTitle;
+
+  /// Where the episode is in the 合集: its index once the sections' episodes
+  /// are put end to end, in their order (0 first).
+  final int order;
+
+  static String groupIdOf(int id) => 'ugcs_$id';
+
+  /// Order first, then the part (parts of one episode stay together; a
+  /// video has far fewer than 100000).
+  static int sortKeyOf(int order, int page) => order * 100000 + page;
+
+  /// Null for anything that is not a record of this shape: a record written
+  /// by a later build with something else under the key reads as without.
+  static UgcSeasonRecord? tryParse(Object? json) {
+    if (json case {'id': final int id, 'order': final int order}) {
+      return UgcSeasonRecord(
+        id: id,
+        title: json['title'] is String ? json['title'] as String : '',
+        sectionId: json['section_id'] is int ? json['section_id'] as int : null,
+        sectionTitle: json['section_title'] is String
+            ? json['section_title'] as String
+            : null,
+        order: order,
+      );
+    }
+    return null;
+  }
+
+  /// The record of [aid] in a 合集 as the video's own answer has it
+  /// (`view.ugc_season`, or the download panel's `ugcSeason` as JSON): its
+  /// `sections[].episodes[]`, in that order. Null when [aid] is in none.
+  static UgcSeasonRecord? fromSeasonJson(Object? season, int aid) {
+    if (season is! Map) return null;
+    final id = season['id'];
+    final sections = season['sections'];
+    if (id is! int || sections is! List) return null;
+    var order = 0;
+    for (final section in sections) {
+      if (section is! Map) continue;
+      final episodes = section['episodes'];
+      if (episodes is! List) continue;
+      for (final episode in episodes) {
+        if (episode is Map && episode['aid'] == aid) {
+          return UgcSeasonRecord(
+            id: id,
+            title: '${season['title'] ?? ''}',
+            sectionId: section['id'] is int ? section['id'] as int : null,
+            sectionTitle: section['title'] is String
+                ? section['title'] as String
+                : null,
+            order: order,
+          );
+        }
+        order++;
+      }
+    }
+    return null;
+  }
+
+  Map<String, Object?> toJson() => {
+    'id': id,
+    'title': title,
+    'section_id': ?sectionId,
+    'section_title': ?sectionTitle,
+    'order': order,
+  };
+
+  @override
+  bool operator ==(Object other) =>
+      other is UgcSeasonRecord &&
+      other.id == id &&
+      other.title == title &&
+      other.sectionId == sectionId &&
+      other.sectionTitle == sectionTitle &&
+      other.order == order;
+
+  @override
+  int get hashCode => Object.hash(id, title, sectionId, sectionTitle, order);
 }
 
 class PageInfo {

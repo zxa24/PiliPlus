@@ -12,9 +12,14 @@ import 'dart:isolate' show Isolate;
 import 'dart:math' as math;
 
 import 'package:PiliPlus/common/constants.dart';
+import 'package:PiliPlus/grpc/bilibili/community/service/dm/v1.pb.dart'
+    show DanmakuElem, DmSegMobileReply;
 import 'package:PiliPlus/grpc/dm.dart';
+import 'package:PiliPlus/grpc/grpc_req.dart';
+import 'package:PiliPlus/http/api.dart';
 import 'package:PiliPlus/http/download.dart';
 import 'package:PiliPlus/http/init.dart';
+import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/models/common/video/source_type.dart';
 import 'package:PiliPlus/models/common/video/video_quality.dart';
 import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
@@ -27,13 +32,16 @@ import 'package:PiliPlus/models_new/video/video_detail/page.dart';
 import 'package:PiliPlus/services/event_log.dart';
 import 'package:PiliPlus/services/subtitle_cache/subtitle_cache.dart';
 import 'package:PiliPlus/services/asr/transcript_files.dart';
+import 'package:PiliPlus/services/download/comment_files.dart';
 import 'package:PiliPlus/services/download/download_extras.dart';
 import 'package:PiliPlus/services/download/download_keepalive.dart';
 import 'package:PiliPlus/services/download/download_manager.dart';
 import 'package:PiliPlus/services/download/download_platform.dart';
 import 'package:PiliPlus/services/download/download_platform_yt.dart';
 import 'package:PiliPlus/services/download/download_progress.dart';
+import 'package:PiliPlus/services/download/download_sync.dart';
 import 'package:PiliPlus/services/download/download_transcripts.dart';
+import 'package:PiliPlus/utils/atomic_text_file.dart';
 import 'package:PiliPlus/utils/cache_manager.dart';
 import 'package:PiliPlus/utils/danmaku_utils.dart';
 import 'package:PiliPlus/utils/device_utils.dart';
@@ -46,7 +54,9 @@ import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:PiliPlus/utils/permission_handler.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
+import 'package:PiliPlus/utils/wbi_sign.dart';
 import 'package:collection/collection.dart' show IterableExtension;
+import 'package:crypto/crypto.dart' show Digest;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart'
@@ -58,6 +68,7 @@ import 'package:path/path.dart' as path;
 import 'package:synchronized/synchronized.dart';
 
 part 'download_platform_bili.dart';
+part 'download_sync_run.dart';
 
 // ref https://github.com/10miaomiao/bilimiao2/blob/master/bilimiao-download/src/main/java/cn/a10miaomiao/bilimiao/download/DownloadService.kt
 
@@ -352,6 +363,8 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     _holdExtras = _startingInBackground;
     initDownloadList();
     SubtitleCache.onSaved = _keepTranscript;
+    // the other parts of a video, whose comments its extras may copy
+    DownloadExtras.siblingsOf = _siblingsOf;
     if (Platform.isAndroid) {
       WidgetsBinding.instance.addObserver(this);
       _keepAliveWorkers = [
@@ -361,9 +374,18 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     }
   }
 
+  /// The listed downloads of [entry]'s video but [entry] (its other parts).
+  Iterable<BiliDownloadEntryInfo> _siblingsOf(BiliDownloadEntryInfo entry) =>
+      downloadList.whereType<BiliDownloadEntryInfo>().where(
+        (e) => e.avid == entry.avid && e.key != entry.key,
+      );
+
   @override
   void onClose() {
     if (SubtitleCache.onSaved == _keepTranscript) SubtitleCache.onSaved = null;
+    if (DownloadExtras.siblingsOf == _siblingsOf) {
+      DownloadExtras.siblingsOf = null;
+    }
     transcripts.dispose();
     if (Platform.isAndroid) WidgetsBinding.instance.removeObserver(this);
     for (final worker in _keepAliveWorkers) {
@@ -713,12 +735,16 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   @visibleForTesting
   static Future<void> Function(Directory pageDir)? readDirectoryGateForTest;
 
+  /// [ugcSeason]: the 合集 the video is in, with its place there
+  /// (feature-logs/download-sync design §3.1); the extras' intro step
+  /// corrects it by the video's own answer.
   void downloadVideo(
     Part page,
     VideoDetailData? videoDetail,
     ugc.EpisodeItem? videoArc,
-    VideoQuality videoQuality,
-  ) {
+    VideoQuality videoQuality, {
+    UgcSeasonRecord? ugcSeason,
+  }) {
     _releaseExtras();
     final cid = page.cid!;
     if (downloadList.indexWhere(
@@ -776,6 +802,7 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
       ownerId: videoDetail?.owner?.mid ?? videoArc?.arc?.author?.mid,
       ownerName: videoDetail?.owner?.name ?? videoArc?.arc?.author?.name,
       pageData: pageData,
+      ugcSeason: ugcSeason,
     );
     _createDownload(entry);
   }
@@ -862,6 +889,10 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   static String _folderKey(String entryDirPath) =>
       path.normalize(entryDirPath).toLowerCase();
 
+  /// Entry folders [_createDownload] is making, until their records are
+  /// written ([_folderKey]s): their page folder stays (review 5 item 6).
+  final _creatingDirs = <String>{};
+
   /// Entry folders [addDownload] is writing (between its checks and the
   /// queue), by [_folderKey].
   final _adding = <String>{};
@@ -920,6 +951,7 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     }
     entry.status = DownloadStatus.wait;
     waitDownloadQueue.add(entry);
+    _syncUncancel(key);
     if (curDownload.value?.status.isDownloading != true) {
       startDownload(entry);
     }
@@ -999,8 +1031,18 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
 
   Future<void> _createDownload(BiliDownloadEntryInfo entry) async {
     final entryDir = await _getDownloadEntryDir(entry);
-    final entryJsonFile = File(path.join(entryDir.path, _entryFile));
-    await entryJsonFile.writeAsString(jsonEncode(entry.toJson()));
+    try {
+      await DownloadService.createGateForTest?.call();
+      final entryJsonFile = File(path.join(entryDir.path, _entryFile));
+      // a record already there (another client's): its own keys stay
+      // (review 2 item 6)
+      await entryJsonFile.writeAsString(
+        jsonEncode(entry.toJsonOver(_BiliPlatform.readRecord(entryJsonFile))),
+      );
+    } finally {
+      _creatingDirs.remove(_folderKey(entryDir.path));
+    }
+    _syncUncancel(entry.key);
     entry
       ..pageDirPath = entryDir.parent.path
       ..entryDirPath = entryDir.path
@@ -1041,8 +1083,10 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
       final moved = path.join(root, aside);
       try {
         await page.rename(moved);
-        // the download that exported it still points at the old place
-        for (final e in downloadList) {
+        // the download that exported it still points at the old place (a
+        // copy: the saves wait, the list can change meanwhile, review 5
+        // item 4)
+        for (final e in [...downloadList]) {
           if (e.mergedPath case final merged?
               when path.isWithin(page.path, merged)) {
             e.mergedPath = path.join(
@@ -1060,8 +1104,17 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
       }
     }
     final pageDir = Directory(path.join(root, dirName, pageDirName));
-    if (!pageDir.existsSync()) {
-      await pageDir.create(recursive: true);
+    // in use from now until its record is written ([_createDownload]): a
+    // delete meanwhile keeps the page folder (review 5 item 6)
+    final key = _folderKey(pageDir.path);
+    _creatingDirs.add(key);
+    try {
+      if (!pageDir.existsSync()) {
+        await pageDir.create(recursive: true);
+      }
+    } catch (_) {
+      _creatingDirs.remove(key);
+      rethrow;
     }
     return pageDir;
   }
@@ -1124,46 +1177,18 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
         if (!isUpdate) {
           _updateCurStatus(DownloadStatus.getDanmaku);
         }
-        // unknown duration: at least the first segment
-        final seg = math.max(
-          (entry.totalTimeMilli / DmUtils.segLength).ceil(),
-          1,
+        final danmaku = await _fetchDanmaku(
+          entry,
+          reported: isUpdate
+              ? null
+              : (round, rounds) {
+                  entry.progress.danmaku(round, rounds);
+                  curDownload.refresh();
+                },
         );
-
-        // the first segment alone, then the rest a few at a time
-        final rounds = 1 + ((seg - 1) / _maxDanmakuConcurrency).ceil();
-        var round = 0;
-        void reported() {
-          if (isUpdate) return;
-          entry.progress.danmaku(round, rounds);
-          curDownload.refresh();
-        }
-
-        reported();
-        final danmaku = (await DmGrpc.dmSegMobile(
-          cid: cid,
-          segmentIndex: 1,
-        )).data;
-        round++;
-        reported();
-        for (var start = 2; start <= seg; start += _maxDanmakuConcurrency) {
-          final end = start + _maxDanmakuConcurrency - 1;
-          final responses = await Future.wait([
-            for (var index = start; index <= seg && index <= end; index++)
-              DmGrpc.dmSegMobile(cid: cid, segmentIndex: index),
-          ]);
-          for (final response in responses) {
-            danmaku.elems.addAll(response.data.elems);
-          }
-          responses.clear();
-          round++;
-          reported();
-        }
-        // through `.tmp` + rename: "更新弹幕" rewrites it under a playing
-        // (or later killed) app, and a torn file would lose the old danmaku
-        final tmp = File('${danmakuFile.path}.tmp');
-        await tmp.writeAsBytes(danmaku.writeToBuffer(), flush: true);
-        await tmp.rename(danmakuFile.path);
+        // whole or not at all: a sync rewrites it under a playing (or later
+        // killed) app, and a torn file would lose the old danmaku
+        await writeBytesAtomic(danmakuFile, danmaku.writeToBuffer());
 
         return true;
       } catch (e) {
@@ -1177,6 +1202,164 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     }
     return true;
   }
+
+  /// All of [entry]'s danmaku segments: the first alone, then the rest a
+  /// few at a time; [reported] is told each round. A segment that fails
+  /// throws ([stopAtWall], a sync's: a wall as [SyncWall]). [beforeRequest]
+  /// (a sync's, review 1 item 5): the segments one at a time instead, it
+  /// awaited before each request (the sync's pause, and its cancel check).
+  Future<DmSegMobileReply> _fetchDanmaku(
+    BiliDownloadEntryInfo entry, {
+    void Function(int round, int rounds)? reported,
+    bool stopAtWall = false,
+    Future<void> Function()? beforeRequest,
+  }) async {
+    final cid = entry.cid;
+    // unknown duration: at least the first segment
+    final seg = math.max((entry.totalTimeMilli / DmUtils.segLength).ceil(), 1);
+    DmSegMobileReply data(LoadingState<DmSegMobileReply> res) {
+      if (stopAtWall) SyncWall.check(res);
+      return res.data;
+    }
+
+    if (beforeRequest != null) {
+      DmSegMobileReply? danmaku;
+      for (var index = 1; index <= seg; index++) {
+        await beforeRequest();
+        final reply = data(
+          await DmGrpc.dmSegMobile(cid: cid, segmentIndex: index),
+        );
+        if (danmaku == null) {
+          danmaku = reply;
+        } else {
+          danmaku.elems.addAll(reply.elems);
+        }
+        reported?.call(index, seg);
+      }
+      return danmaku!;
+    }
+    final rounds = 1 + ((seg - 1) / _maxDanmakuConcurrency).ceil();
+    var round = 0;
+    reported?.call(round, rounds);
+    final danmaku = data(await DmGrpc.dmSegMobile(cid: cid, segmentIndex: 1));
+    round++;
+    reported?.call(round, rounds);
+    for (var start = 2; start <= seg; start += _maxDanmakuConcurrency) {
+      final end = start + _maxDanmakuConcurrency - 1;
+      final responses = await Future.wait([
+        for (var index = start; index <= seg && index <= end; index++)
+          DmGrpc.dmSegMobile(cid: cid, segmentIndex: index),
+      ]);
+      for (final response in responses) {
+        danmaku.elems.addAll(data(response).elems);
+      }
+      responses.clear();
+      round++;
+      reported?.call(round, rounds);
+    }
+    return danmaku;
+  }
+
+  /// The action's name in the menus and the toolbar's tooltip (user
+  /// 2026-11-22 D1; the toolbar shows [syncShortLabel]).
+  static const syncLabel = '同步弹幕和评论';
+  static const syncShortLabel = '同步';
+
+  /// Where the syncs stand (feature-logs/download-sync design §6, D3).
+  final syncState = Rx<SyncState>(SyncState());
+
+  /// Deleted while a sync runs: nothing more written for them.
+  final _syncCancelled = <DownloadKey>{};
+
+  /// The video a sync is doing now, and its job.
+  DownloadKey? _syncCurrentKey;
+  Future<void>? _syncCurrentJob;
+
+  /// Sync runs queued or running (review 1 item 10: a delete is honoured
+  /// from the queueing to the end, pauses included).
+  int _syncRuns = 0;
+
+  /// How many risk-control walls the runs have met: a run queued before a
+  /// wall is dropped (review 1 item 10), one queued after it runs (review
+  /// 3 item 10).
+  int _syncWallGen = 0;
+
+  /// The comments a sync has merged since the runs began, by aid, and the
+  /// parts that got them (review 2 item 17, review 3 item 6): another part
+  /// of the video, listed meanwhile or not written then, gets them without
+  /// another fetch. Only a fetch and merge that succeeded is kept; cleared
+  /// when no run is left.
+  final _syncedComments = <int, _SyncedComments>{};
+
+  /// The aid of each key a run has queued since the runs began: whether a
+  /// part of a video is still queued (review 4 item 5).
+  final _syncAidOf = <DownloadKey, int>{};
+
+  /// The run each queued key belongs to: a run's cleanup takes only its own
+  /// (review 5 item 3).
+  final _syncQueuedBy = <DownloadKey, Object>{};
+
+  /// How often each key was cancelled (deleted) since the runs began: a
+  /// download of it again clears the cancel only if none came since
+  /// (review 5 item 7).
+  final _syncCancelGen = <DownloadKey, int>{};
+
+  /// When a sync's last video ended (its last request), whichever run: the
+  /// next waits [DownloadSync.pauseBetween] from it (review 5 item 5).
+  DateTime? _syncLastRequestAt;
+
+  /// A new download of [key] (deleted while runs went on): synced again
+  /// once it is listed, no longer passed over as deleted (review 5 item
+  /// 7) — once nothing of the deleted one is being written or synced.
+  void _syncUncancel(DownloadKey key) {
+    if (!_syncCancelled.contains(key)) return;
+    final gen = _syncCancelGen[key] ?? 0;
+    Future.wait([
+      ?_syncPartWrites[key],
+      if (_syncCurrentKey == key) ?_syncCurrentJob,
+    ]).then((_) {
+      if ((_syncCancelGen[key] ?? 0) == gen) _syncCancelled.remove(key);
+    });
+  }
+
+  /// Tests only: waited for before each copy a sync reads its comments
+  /// back from (review 5 item 4: the list changed meanwhile).
+  @visibleForTesting
+  static Future<void> Function()? syncReadBackGateForTest;
+
+  /// Tests only: whether a sync holds [avid]'s merged comments in memory
+  /// now (they are let go once no part of it is queued).
+  @visibleForTesting
+  bool syncCommentsHeldForTest(int avid) =>
+      _syncedComments[avid]?.comments != null;
+
+  /// A sync writing into a part's folders now, by the part (review 1 item
+  /// 8: a delete of that part waits for it).
+  final _syncPartWrites = <DownloadKey, Future<void>>{};
+
+  /// Tests only: awaited before a sync writes into a part's folders.
+  @visibleForTesting
+  static Future<void> Function(DownloadEntry part)? syncPartWriteGateForTest;
+
+  /// 「同步弹幕和评论」 of [entries] (design §6): bilibili's complete ones
+  /// listed, one after another after what the extras' chain holds; the
+  /// returned future is the end of the run.
+  Future<void> syncEntries(Iterable<DownloadEntry> entries) {
+    _releaseExtras();
+    return _sync(entries);
+  }
+
+  /// What a sync asks bilibili for, as it does it (the self-test counts
+  /// its requests around it).
+  SyncNetwork get syncNetwork => _BiliSyncNetwork(this);
+
+  /// Tests and the self-test only: in place of what a sync asks bilibili
+  /// for.
+  static SyncNetwork? syncNetworkForTest;
+
+  /// Tests only: the sync's pauses (between videos, between requests).
+  @visibleForTesting
+  static ({Duration between, Duration requests})? syncPausesForTest;
 
   /// A start, in the platform's steps (stage-2 plan §2.3). [gen] is
   /// checked after each step that awaits: a pause, a delete or another
@@ -1339,8 +1522,22 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   /// Tests only: [_getDownloadEntryDir] (bilibili's folder, an old export
   /// in its way moved aside).
   @visibleForTesting
-  Future<Directory> entryDirForTest(BiliDownloadEntryInfo entry) =>
-      _getDownloadEntryDir(entry);
+  Future<Directory> entryDirForTest(BiliDownloadEntryInfo entry) async {
+    final dir = await _getDownloadEntryDir(entry);
+    _creatingDirs.remove(_folderKey(dir.path));
+    return dir;
+  }
+
+  /// Tests only: [_createDownload], as a download from the video page
+  /// makes one.
+  @visibleForTesting
+  Future<void> createDownloadForTest(BiliDownloadEntryInfo entry) =>
+      _createDownload(entry);
+
+  /// Tests only: waited for between [_createDownload]'s folder and its
+  /// record (a delete then sees the folder still empty).
+  @visibleForTesting
+  static Future<void> Function()? createGateForTest;
 
   /// Tests only: an entry saved the way the downloads save it.
   @visibleForTesting
@@ -1787,6 +1984,14 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     if (!identical(listed, entry)) {
       listed.extrasPending = entry.extrasPending;
       platformOf(entry).copyCommentsRetry(from: entry, to: listed);
+      // the 合集 the intro step found, and whether it is on disk yet
+      // (review 2 item 13): the listed one's next save keeps it
+      if ((entry, listed) case (
+        final BiliDownloadEntryInfo from,
+        final BiliDownloadEntryInfo to,
+      )) {
+        to.takeRecordStateOf(from);
+      }
     }
     _scheduleComments(listed);
   }
@@ -1794,6 +1999,20 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   /// Stops the extras export of a deleted entry; a running one is awaited so
   /// it cannot write into (or recreate) a folder that is being removed.
   Future<void> _cancelExtras(DownloadKey key) async {
+    // a sync: not done for it any more, and the one of it running is
+    // awaited (as an extras job is, below)
+    if (_syncRuns > 0) {
+      _syncCancelled.add(key);
+      _syncCancelGen[key] = (_syncCancelGen[key] ?? 0) + 1;
+      _syncQueuedBy.remove(key);
+      if (syncState.value.queued.remove(key)) syncState.refresh();
+      // the last part of a video waiting gone: its comments let go of
+      // (review 5 item 2)
+      _releaseSyncedBodies();
+      // a sync of another part writing into this one's folders
+      await _syncPartWrites[key];
+      if (_syncCurrentKey == key) await _syncCurrentJob;
+    }
     _commentTimers.remove(key)?.cancel();
     await transcripts.forget(key);
     extrasQueue.removeWhere((e) => e.key == key);
@@ -2016,13 +2235,6 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   static String exportFolderName(String name) =>
       _internalPageName.hasMatch(name) ? '$name (视频)' : name;
 
-  /// Internal page folders hold only entry folders; a folder with files at
-  /// its top level is an export (or the user's own) that happens to carry
-  /// the page folder's name.
-  static bool _isForeignFolder(Directory dir) => dir.listSync().any(
-    (e) => e is File && !_isOsClutter(path.basename(e.path)),
-  );
-
   /// Whether [dir] is an export of this app (not just a folder with files
   /// that happens to be named like an avid / season, which may be the
   /// user's own): it holds `<its name>.<ext>`, the video, or the download
@@ -2037,13 +2249,21 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     });
   }
 
-  /// Files the OS / file managers drop into folders on their own.
+  /// Files the OS / file managers drop into folders on their own, by name
+  /// (download-sync review 4 item 2: any other file, hidden or not, is
+  /// someone's and keeps its folder).
   static bool _isOsClutter(String name) {
     final lower = name.toLowerCase();
-    return name.startsWith('.') || // .DS_Store, ._*, .nomedia ...
-        lower == 'desktop.ini' ||
-        lower == 'thumbs.db' ||
-        lower == 'ehthumbs.db';
+    return const {
+          '.ds_store',
+          'desktop.ini',
+          'thumbs.db',
+          'ehthumbs.db',
+          '.localized',
+          '.directory',
+        }.contains(lower) ||
+        // macOS's AppleDouble files beside copied ones
+        name.startsWith('._');
   }
 
   Future<String> _exportFilePath(DownloadEntry entry) async {
@@ -2151,22 +2371,7 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     await _cancelExtras(entry.key);
     if (deleteExported) await _deleteMerged(entry);
     await _savesDone(entry);
-    final downloadDir = Directory(entry.pageDirPath);
-    // the download folder may have changed since this entry was listed: a
-    // path outside the configured root is not ours to remove
-    if (downloadDir.existsSync() &&
-        path.isWithin(downloadPath, entry.entryDirPath)) {
-      // a page folder that is also an export folder (made before exports
-      // avoided internal names) keeps the export's files
-      if (!await downloadDir.lengthGte(2) && !_isForeignFolder(downloadDir)) {
-        await downloadDir.tryDel(recursive: true);
-      } else {
-        final entryDir = Directory(entry.entryDirPath);
-        if (entryDir.existsSync()) {
-          await entryDir.tryDel(recursive: true);
-        }
-      }
-    }
+    await _removeEntryFolder(entry);
     if (refresh) {
       flagNotifier.refresh();
     }
@@ -2180,8 +2385,11 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     _releaseExtras();
     // pages of one video share the folder: a page still downloading or
     // merging must be stopped first, or it recreates what is deleted here
-    for (final entry in [...downloadList, ...waitDownloadQueue]) {
-      if (entry.pageDirPath != pageDirPath) continue;
+    final inPage = [
+      for (final entry in [...downloadList, ...waitDownloadQueue])
+        if (entry.pageDirPath == pageDirPath) entry,
+    ];
+    for (final entry in inPage) {
       if (_mergingKeys.contains(entry.key)) {
         _mergeDeletedKeys.add(entry.key);
       }
@@ -2197,25 +2405,81 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
       await _savesDone(entry);
     }
     waitDownloadQueue.removeWhere((e) => e.pageDirPath == pageDirPath);
-    final pageDir = Directory(pageDirPath);
-    // as in [deleteDownload]: never remove a folder outside the configured
-    // download root (the root can change while this page is listed)
-    if (path.isWithin(downloadPath, pageDirPath)) {
-      if (pageDir.existsSync() && _isForeignFolder(pageDir)) {
-        // also an export folder: remove only the downloads inside it
-        for (final e in pageDir.listSync()) {
-          if (e is Directory && isEntryDir(e, tmp: false)) {
-            await e.tryDel(recursive: true);
-          }
-        }
-      } else {
-        await pageDir.tryDel(recursive: true);
-      }
+    // the listed ones' folders only: a record there the list could not
+    // read (another platform's, a broken one) stays, and so does the page
+    // folder then (review 3 item 1)
+    for (final entry in inPage) {
+      await _removeEntryFolder(entry);
     }
     downloadList.removeWhere((e) => e.pageDirPath == pageDirPath);
     if (curDownload.value == null) nextDownload();
     if (refresh) {
       flagNotifier.refresh();
+    }
+  }
+
+  /// LibrePili: deletes one group of the list ([entries], which can span
+  /// several page folders: a 合集, feature-logs/download-sync design §1.2),
+  /// entry by entry: only their own folders go, and a page folder only
+  /// once nothing else is left in it ([_removeEntryFolder], review 3 item
+  /// 1) — a part still queued there, or a record the list could not read,
+  /// keeps it.
+  Future<void> deleteGroup(
+    List<DownloadEntry> entries, {
+    bool refresh = true,
+    bool deleteExported = false,
+  }) async {
+    for (final entry in [...entries]) {
+      await deleteDownload(
+        entry: entry,
+        removeList: true,
+        refresh: false,
+        deleteExported: deleteExported,
+      );
+    }
+    if (refresh) flagNotifier.refresh();
+  }
+
+  /// [entry]'s own folder deleted, then its page folder when nothing but
+  /// what the OS drops into folders ([_isOsClutter]) and empty folders is
+  /// left there (review 3 item 1, review 4 items 2 and 10: never
+  /// a sibling the list does not hold — a record it could not read,
+  /// another platform's). Never outside the configured download root (it
+  /// can change while the entry is listed); a page folder that is also an
+  /// export folder (made before exports avoided internal names) keeps the
+  /// export's files.
+  Future<void> _removeEntryFolder(DownloadEntry entry) async {
+    if (!path.isWithin(downloadPath, entry.entryDirPath)) return;
+    final entryDir = Directory(entry.entryDirPath);
+    if (entryDir.existsSync()) await entryDir.tryDel(recursive: true);
+    final pageDir = Directory(entry.pageDirPath);
+    if (path.equals(pageDir.path, entryDir.path) ||
+        !path.isWithin(downloadPath, pageDir.path) ||
+        !pageDir.existsSync()) {
+      return;
+    }
+    // a folder being made in it (its record not written yet): kept
+    // (review 5 item 6)
+    final pageKey = _folderKey(pageDir.path);
+    if ([..._creatingDirs, ..._adding].any(
+      (dir) => path.isWithin(pageKey, dir),
+    )) {
+      return;
+    }
+    try {
+      final left = pageDir.listSync();
+      // an empty folder is nobody's (a record that was never written):
+      // it keeps nothing alive; one with anything in it does (review 4
+      // item 10)
+      if (left.every(
+        (e) =>
+            (e is File && _isOsClutter(path.basename(e.path))) ||
+            (e is Directory && e.listSync().isEmpty),
+      )) {
+        await pageDir.tryDel(recursive: true);
+      }
+    } on FileSystemException {
+      // gone meanwhile, or not ours to list: left as it is
     }
   }
 

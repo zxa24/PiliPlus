@@ -1,5 +1,3 @@
-import 'dart:async';
-
 import 'package:PiliPlus/common/style.dart';
 import 'package:PiliPlus/common/widgets/appbar/appbar.dart';
 import 'package:PiliPlus/common/widgets/badge.dart';
@@ -10,7 +8,6 @@ import 'package:PiliPlus/common/widgets/loading_widget/http_error.dart';
 import 'package:PiliPlus/common/widgets/scaffold/simple_scaffold.dart';
 import 'package:PiliPlus/common/widgets/select_mask.dart';
 import 'package:PiliPlus/models/common/badge_type.dart';
-import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
 import 'package:PiliPlus/models_new/download/download_info.dart';
 import 'package:PiliPlus/pages/download/controller.dart';
 import 'package:PiliPlus/pages/download/delete_dialog.dart';
@@ -23,7 +20,6 @@ import 'package:PiliPlus/utils/cache_manager.dart';
 import 'package:PiliPlus/utils/grid.dart';
 import 'package:PiliPlus/utils/platform_utils.dart';
 import 'package:collection/collection.dart';
-import 'package:flutter_smart_dialog/flutter_smart_dialog.dart';
 import 'package:get/get.dart';
 import 'package:material_ui/material_ui.dart'
     hide SliverGridDelegateWithMaxCrossAxisExtent;
@@ -63,35 +59,29 @@ class _DownloadPageState extends State<DownloadPage> with GridMixin {
           appBar: MultiSelectAppBarWidget(
             ctr: _controller,
             actions: [
-              DanmakuUpdateAction(
+              SyncAction(
                 ctr: _controller,
                 checked: () => _controller.allChecked.expand((e) => e.entries),
-                child: TextButton(
-                  style: TextButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                  ),
-                  onPressed: () async {
-                    final future = [
-                      for (final page in _controller.allChecked)
-                        // bilibili's own
-                        for (final e
-                            in page.entries.whereType<BiliDownloadEntryInfo>())
-                          _downloadService.downloadDanmaku(
-                            entry: e,
-                            isUpdate: true,
-                          ),
-                    ];
-                    _controller.handleSelect();
-                    final res = await Future.wait(future);
-                    if (res.every((e) => e)) {
-                      SmartDialog.showToast('更新成功');
-                    } else {
-                      SmartDialog.showToast('更新失败');
-                    }
-                  },
-                  child: Text(
-                    '更新',
-                    style: TextStyle(color: theme.colorScheme.onSurface),
+                child: Tooltip(
+                  message: DownloadService.syncLabel,
+                  child: TextButton(
+                    style: TextButton.styleFrom(
+                      visualDensity: VisualDensity.compact,
+                    ),
+                    onPressed: () {
+                      final entries = [
+                        for (final page in _controller.allChecked)
+                          ...([...page.entries]..sort(
+                            (a, b) => a.sortKey.compareTo(b.sortKey),
+                          )),
+                      ];
+                      _controller.handleSelect();
+                      _downloadService.syncEntries(entries);
+                    },
+                    child: Text(
+                      DownloadService.syncShortLabel,
+                      style: TextStyle(color: theme.colorScheme.onSurface),
+                    ),
                   ),
                 ),
               ),
@@ -203,7 +193,7 @@ class _DownloadPageState extends State<DownloadPage> with GridMixin {
                           gridDelegate: gridDelegate,
                           itemBuilder: (context, index) {
                             final item = _controller.pages[index];
-                            if (item.entries.length == 1) {
+                            if (!showsAsGroup(item)) {
                               final entry = item.entries.first;
                               return DetailItem(
                                 entry: entry,
@@ -276,8 +266,8 @@ class _DownloadPageState extends State<DownloadPage> with GridMixin {
                     await _downloadService
                         .platformOf(pageInfo.entries.first)
                         .onDeleted(pageInfo.entries);
-                    _downloadService.deletePage(
-                      pageDirPath: pageInfo.dirPath,
+                    _downloadService.deleteGroup(
+                      pageInfo.entries,
                       deleteExported: deleteExported,
                     );
                   },
@@ -390,13 +380,25 @@ class _DownloadPageState extends State<DownloadPage> with GridMixin {
                       crossAxisAlignment: .end,
                       mainAxisAlignment: .spaceBetween,
                       children: [
-                        Text(
-                          '${CacheManager.formatSize(pageInfo.entries.fold(0, (p, n) => p + n.totalBytes))}  ${first.ownerName ?? ""}',
-                          style: TextStyle(
-                            fontSize: 12,
-                            height: 1.6,
-                            color: theme.colorScheme.outline,
-                          ),
+                        Flexible(
+                          child: Obx(() {
+                            // LibrePili: a sync of the group's entries: how
+                            // many are done (user 2026-11-22 D3)
+                            final sync = _downloadService.syncState.value.of(
+                              pageInfo.entries.map((e) => e.key),
+                            );
+                            return Text(
+                              '${CacheManager.formatSize(pageInfo.entries.fold(0, (p, n) => p + n.totalBytes))}  ${first.ownerName ?? ""}'
+                              '${sync == null ? '' : '  同步 ${sync.done}/${sync.total}'}',
+                              style: TextStyle(
+                                fontSize: 12,
+                                height: 1.6,
+                                color: sync == null
+                                    ? theme.colorScheme.outline
+                                    : theme.colorScheme.primary,
+                              ),
+                            );
+                          }),
                         ),
                         _downloadService
                             .platformOf(first)

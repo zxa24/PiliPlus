@@ -4,16 +4,15 @@ import 'package:PiliPlus/pages/common/multi_select/base.dart'
 
 class DownloadPageInfo with MultiSelectData {
   final String pageId;
-  final String dirPath;
-  final String title;
+
+  String title;
   String cover;
   int sortKey;
-  final int? seasonType;
+  int? seasonType;
   final List<DownloadEntry> entries;
 
   DownloadPageInfo({
     required this.pageId,
-    required this.dirPath,
     required this.title,
     required this.cover,
     required this.sortKey,

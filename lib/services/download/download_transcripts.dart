@@ -105,7 +105,9 @@ class DownloadTranscripts {
   /// What the list shows of the downloads already there: read from the
   /// files beside them, in the background.
   Future<void> readKnown() async {
-    for (final entry in entries()) {
+    // a copy: the list can change while a file is read (a delete; review 2
+    // item 19: "Concurrent modification during iteration")
+    for (final entry in [...entries()]) {
       final merged = entry.mergedPath;
       if (!entry.isCompleted || merged == null) continue;
       final kept = await TranscriptFiles.read(

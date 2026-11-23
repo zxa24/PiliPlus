@@ -14,9 +14,12 @@ import 'package:PiliPlus/http/loading_state.dart';
 import 'package:PiliPlus/http/video.dart';
 import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
 import 'package:PiliPlus/models_new/video/video_play_info/subtitle.dart';
+import 'package:PiliPlus/pages/video/reply/local_comments.dart';
 import 'package:PiliPlus/services/asr/asr_service.dart';
 import 'package:PiliPlus/services/asr/transcript_files.dart';
+import 'package:PiliPlus/services/download/comment_files.dart';
 import 'package:PiliPlus/services/download/download_progress.dart';
+import 'package:PiliPlus/services/download/download_sync.dart';
 import 'package:PiliPlus/services/download/preview_sheet.dart';
 import 'package:PiliPlus/services/subtitle_cache/subtitle_cache.dart';
 import 'package:PiliPlus/utils/extension/string_ext.dart';
@@ -24,8 +27,9 @@ import 'package:PiliPlus/utils/atomic_text_file.dart';
 import 'package:PiliPlus/utils/path_utils.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/wbi_sign.dart';
+import 'package:collection/collection.dart' show IterableExtension;
 import 'package:crypto/crypto.dart' show md5;
-import 'package:dio/dio.dart' show Options, ResponseType;
+import 'package:dio/dio.dart' show DioException, Options, ResponseType;
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as path;
@@ -86,20 +90,7 @@ abstract final class DownloadExtras {
       if (cancelled?.call() ?? false) throw const _Cancelled();
     }
 
-    try {
-      // this folder is the user's shareable copy: the absolute paths of this
-      // device (they hold the account / user name) are left out. The reader
-      // ([LocalPlayer]) resolves the video file locally anyway.
-      final info = entry.toJson()
-        ..remove('merged_path')
-        ..remove('merged_parts')
-        ..remove('extras_pending')
-        ..remove('transcript_pending');
-      await writeTextAtomic(
-        File(path.join(folder, infoName)),
-        const JsonEncoder.withIndent(' ').convert(info),
-      );
-    } catch (_) {}
+    await writeInfo(entry, folder);
     Future<void> step(String name, Future<Object?> Function() body) async {
       if (cancelled?.call() ?? false) return;
       progress?.extrasStart(name);
@@ -114,10 +105,14 @@ abstract final class DownloadExtras {
     }
 
     // always: it is small, and without it the offline page has no intro
+    final season = entry.ugcSeason;
     await step(
       DownloadProgress.stepIntro,
       () => _intro(entry, folder, base, check),
     );
+    // the 合集 as the video's own answer has it (the entry's record is saved
+    // when the extras are done): the shareable copy too
+    if (entry.ugcSeason != season) await writeInfo(entry, folder);
 
     if (Pref.dlSaveCover) {
       await step(DownloadProgress.stepCover, () async {
@@ -183,6 +178,51 @@ abstract final class DownloadExtras {
       });
     }
     return written;
+  }
+
+  /// Writes [infoName] (the record's shareable copy) into [folder]. The
+  /// absolute paths of this device (they hold the account / user name) are
+  /// left out: the reader ([LocalPlayer]) resolves the video file locally
+  /// anyway. A 合集 only inferred is not in it ([toJson] leaves it out).
+  ///
+  /// A failure is let go, but marked on [entry]
+  /// ([BiliDownloadEntryInfo.infoUnwritten]: the next sync writes it
+  /// again); [strict] (a sync's) throws it as well, so it is counted
+  /// (review 2 item 4).
+  static Future<void> writeInfo(
+    BiliDownloadEntryInfo entry,
+    String folder, {
+    bool strict = false,
+  }) async {
+    try {
+      final info = entry.toJson()
+        ..remove('merged_path')
+        ..remove('merged_parts')
+        ..remove('extras_pending')
+        ..remove('transcript_pending');
+      await writeTextAtomic(
+        File(path.join(folder, infoName)),
+        const JsonEncoder.withIndent(' ').convert(info),
+      );
+      entry.infoUnwritten = false;
+    } catch (_) {
+      entry.infoUnwritten = true;
+      if (strict) rethrow;
+    }
+  }
+
+  /// The 合集 [view] (the video's answer) puts [entry] in, set on it
+  /// (feature-logs/download-sync design §3.1) and returned; null when the
+  /// answer has none for it. One it is in no more is left as recorded: an
+  /// answer without the 合集 says nothing for sure.
+  static UgcSeasonRecord? takeSeason(BiliDownloadEntryInfo entry, Map view) {
+    if (entry.ep != null) return null;
+    final season = UgcSeasonRecord.fromSeasonJson(
+      view['ugc_season'],
+      entry.avid,
+    );
+    if (season != null) entry.setSeason(season);
+    return season;
   }
 
   /// The video file of [base] in [folder]: the extensions a merge or a
@@ -279,6 +319,7 @@ abstract final class DownloadExtras {
       await WbiSign.makSign({'bvid': entry.bvid}),
     );
     if (view is! Map<String, dynamic>) throw StateError('view: $view');
+    takeSeason(entry, view);
     // the whole season's episodes: large, and not shown offline
     view.remove('ugc_season');
     check();
@@ -351,11 +392,105 @@ abstract final class DownloadExtras {
     bool Function()? cancelled,
     DownloadProgress? progress,
   ) async {
+    // the parts of one video share its comments: another part's, saved
+    // lately, are copied instead of asked for again (design §4)
+    if (await copyRecentComments(entry, folder, base, check: check)
+        case final from?) {
+      return 'copied from $from';
+    }
+    final ({List<Map<String, Object?>> items, int images, bool partial}) got;
+    try {
+      got = await fetchComments(
+        entry,
+        folder,
+        check: check,
+        cancelled: cancelled,
+        progress: progress,
+      );
+    } on CommentsClosed {
+      // nothing to save, and nothing failed
+      return 'comments closed';
+    }
+    final (:items, :images, :partial) = got;
+    check();
+    // encoded off the UI thread (review 2 item 7)
+    final encoded = await CommentFiles.encode(
+      commentsJson(entry, items, partial: partial),
+    );
+    check();
+    await writeChunksAtomic(
+      File(path.join(folder, '$base$commentsSuffix')),
+      encoded.chunks(entry.showTitle),
+    );
+    return '${items.length} comments, $images images${partial ? ', partial' : ''}';
+  }
+
+  /// A comments file of [entry]'s video holding [items] (format 2: 1 with
+  /// `pb`, `files`, `avatarFile` and `upMid`; readers of 1 read it as
+  /// before). [firstFetchedAt]: when the oldest of them was first saved (a
+  /// sync's, design §3.2); [partial]: a request failed on the way, so they
+  /// are not all there were — not copied for another part (review 1, item
+  /// 3). Readers that do not know these pass over them.
+  static Map<String, Object?> commentsJson(
+    BiliDownloadEntryInfo entry,
+    List<Map<String, Object?>> items, {
+    String? firstFetchedAt,
+    bool partial = false,
+  }) => {
+    'format': 'librepili-comments-2',
+    'oid': entry.avid,
+    'bvid': entry.bvid,
+    'upMid': ?entry.ownerId,
+    'title': entry.showTitle,
+    'sort': 'hot',
+    'fetchedAt': DateTime.now().toIso8601String(),
+    'firstFetchedAt': ?firstFetchedAt,
+    if (partial) 'partial': true,
+    'count': items.length,
+    'comments': items,
+  };
+
+  /// bilibili's answers for a video whose comments are closed: the set the
+  /// reply panel treats so (pages/common/reply_controller.dart,
+  /// pages/dynamics_detail/view.dart). On the first page, [fetchComments]
+  /// throws [CommentsClosed] for them (download-sync review 4 item 7).
+  static const commentsClosedCodes = {12061, 12002};
+
+  /// Tests only: in place of [ReplyGrpc.mainList] / [ReplyGrpc.detailList].
+  @visibleForTesting
+  static Future<LoadingState<MainListReply>> Function(Int64? cursorNext)?
+  mainListForTest;
+  @visibleForTesting
+  static Future<LoadingState<DetailListReply>> Function(
+    int root,
+    String? offset,
+  )?
+  detailListForTest;
+
+  /// [entry]'s video's hot comments, as many as 下载评论数 says, each with
+  /// up to 每条评论保存回复数 replies, their images saved into [folder]
+  /// ([CommentImages]).
+  ///
+  /// [strict] (a sync's, review 1 items 3 and 4): any request that fails
+  /// throws — [SyncWall] for a risk-control answer ([DownloadSync.isWall]),
+  /// an image's HTTP 412 included — so a sync never takes a part of the
+  /// list for all of it. Otherwise (a download's) what came before a failed
+  /// request is kept and the result says [partial].
+  static Future<({List<Map<String, Object?>> items, int images, bool partial})>
+  fetchComments(
+    BiliDownloadEntryInfo entry,
+    String folder, {
+    required void Function() check,
+    bool Function()? cancelled,
+    DownloadProgress? progress,
+    bool strict = false,
+  }) async {
     final maxRoots = Pref.dlCommentCount;
     final maxReplies = Pref.dlReplyCount;
     // bangumi episodes are commented on by aid as well
     final oid = entry.avid;
     final roots = <ReplyInfo>[];
+    var partial = false;
     Int64? cursorNext;
     var pages = 0;
     final pagesPlanned = (maxRoots / DownloadProgress.commentsPerPage).ceil();
@@ -366,14 +501,27 @@ abstract final class DownloadExtras {
         pages,
         math.max(pagesPlanned, pages + 1),
       );
-      final res = await ReplyGrpc.mainList(
-        oid: oid,
-        mode: Mode.MAIN_LIST_HOT,
-        offset: null,
-        cursorNext: cursorNext,
-      );
+      final res =
+          await (mainListForTest?.call(cursorNext) ??
+              ReplyGrpc.mainList(
+                oid: oid,
+                mode: Mode.MAIN_LIST_HOT,
+                offset: null,
+                cursorNext: cursorNext,
+              ));
       if (res is! Success<MainListReply>) {
+        // closed by the uploader: none, not a failure (review 4 item 7)
+        if (pages == 0 &&
+            res is Error &&
+            commentsClosedCodes.contains(res.code)) {
+          throw const CommentsClosed();
+        }
+        if (strict) {
+          SyncWall.check(res);
+          throw StateError('comment page ${pages + 1}: $res');
+        }
         if (roots.isEmpty) throw StateError('$res');
+        partial = true;
         break;
       }
       final page = res.response;
@@ -386,46 +534,246 @@ abstract final class DownloadExtras {
     if (roots.length > maxRoots) roots.removeRange(maxRoots, roots.length);
     progress?.extrasDone(DownloadProgress.stepCommentList);
 
-    final images = CommentImages(folder, cancelled: cancelled);
+    final images = CommentImages(
+      folder,
+      cancelled: cancelled,
+      stopAtWall: strict,
+    );
+    // before every request from here on (replies included): an image's wall
+    // stops the fetch at once (review 2 item 5)
+    void guard() {
+      check();
+      if (images.walled) throw const SyncWall('HTTP 412 (comment image)');
+    }
+
     final List<Map<String, Object?>> items;
     try {
       final pending = <Future<Map<String, Object?>>>[];
       for (final (i, root) in roots.indexed) {
-        check();
+        guard();
         progress?.extras(DownloadProgress.stepComments, i, roots.length);
         var replies = root.replies.toList();
         final wanted = math.min(maxReplies, root.count.toInt());
         if (replies.length < wanted) {
-          replies = await _replies(oid, root.id.toInt(), wanted, check);
+          final fetched = await _replies(
+            oid,
+            root.id.toInt(),
+            wanted,
+            guard,
+            strict: strict,
+          );
+          if (!fetched.complete) partial = true;
+          // a failed fetch keeps at least the ones shown under it
+          if (fetched.replies.length >= replies.length) {
+            replies = fetched.replies;
+          }
         }
         // its pictures are fetched while the next ones' replies are asked
         pending.add(_withReplies(root, replies.take(maxReplies), images));
       }
       items = await Future.wait(pending);
-    } finally {
+    } catch (_) {
       // a cancelled export leaves nothing being written into the folder
       await images.settled();
+      // a wall met anywhere wins over whatever else went wrong meanwhile
+      if (images.walled) throw const SyncWall('HTTP 412 (comment image)');
+      rethrow;
     }
+    await images.settled();
+    if (images.walled) throw const SyncWall('HTTP 412 (comment image)');
+    return (items: items, images: images.saved, partial: partial);
+  }
 
-    final json = {
-      // 2: 1 with `pb`, `files`, `avatarFile` and `upMid` (readers of 1
-      // read it as before)
-      'format': 'librepili-comments-2',
-      'oid': oid,
-      'bvid': entry.bvid,
-      'upMid': ?entry.ownerId,
-      'title': entry.showTitle,
-      'sort': 'hot',
-      'fetchedAt': DateTime.now().toIso8601String(),
-      'count': items.length,
-      'comments': items,
-    };
-    check();
-    await writeTextAtomic(
-      File(path.join(folder, '$base$commentsSuffix')),
-      const JsonEncoder.withIndent(' ').convert(json),
+  /// The other downloads of [entry]'s video (its other parts), the download
+  /// service's list; null: none known (a test, or no service).
+  static Iterable<BiliDownloadEntryInfo> Function(BiliDownloadEntryInfo entry)?
+  siblingsOf;
+
+  /// How old another part's comments may be to be copied (user 2026-11-22
+  /// D5).
+  static const recentComments = Duration(hours: 24);
+
+  /// The comments file of [entry] beside its video; null without a video.
+  static File? commentsFileOf(BiliDownloadEntryInfo entry) {
+    final merged = entry.mergedPath;
+    if (merged == null) return null;
+    return File(
+      path.join(
+        path.dirname(merged),
+        '${path.basenameWithoutExtension(merged)}$commentsSuffix',
+      ),
     );
-    return '${items.length} comments, ${images.saved} images';
+  }
+
+  /// A saved comments file as JSON; null when it is not one of format 2
+  /// (format 1 has no `pb`: not merged, not copied).
+  static Map<String, dynamic>? readComments(File file) {
+    try {
+      final json = jsonDecode(file.readAsStringSync());
+      if (json is Map<String, dynamic> &&
+          json['format'] == 'librepili-comments-2' &&
+          json['comments'] is List) {
+        return json;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// A comments file as a sync merges it ([CommentFiles.readForMerge]).
+  static ({
+    List<Map<String, Object?>> comments,
+    DateTime? fetchedAt,
+    DateTime? firstFetchedAt,
+  })
+  readCommentsForMerge(File file) => CommentFiles.readForMerge(file);
+
+  /// Copies the comments another part of [entry]'s video saved within
+  /// [recentComments] (the newest whole one: not a `partial` list), and the
+  /// files under [CommentImages.dirName] they point at, into [folder] as
+  /// [base]'s. Returns the file copied; null when there was none, or when
+  /// an image it points at is not there to copy (nothing but images
+  /// written then: the comments are asked for instead, review 1 item 4).
+  ///
+  /// Which one is chosen from the files' heads alone ([CommentFiles.head]);
+  /// only that one is read whole, off the UI thread (review 2 item 7: an
+  /// 82-part video read every sibling's whole file for each part).
+  static Future<String?> copyRecentComments(
+    BiliDownloadEntryInfo entry,
+    String folder,
+    String base, {
+    void Function()? check,
+  }) async {
+    final now = DateTime.now();
+    final candidates = <({File file, DateTime at})>[];
+    for (final sibling
+        in siblingsOf?.call(entry) ?? const <BiliDownloadEntryInfo>[]) {
+      if (sibling.avid != entry.avid || sibling.key == entry.key) continue;
+      final file = commentsFileOf(sibling);
+      if (file == null || path.equals(file.parent.path, folder)) continue;
+      final head = CommentFiles.head(file);
+      final at = head?.fetchedAt;
+      if (head == null ||
+          head.format != 'librepili-comments-2' ||
+          head.partial ||
+          at == null ||
+          now.difference(at) > recentComments) {
+        continue;
+      }
+      candidates.add((file: file, at: at));
+    }
+    candidates.sort((a, b) => b.at.compareTo(a.at));
+    for (final (:file, at: _) in candidates) {
+      final encoded = await CommentFiles.reencode(file.path);
+      // not one after all (changed meanwhile): the next
+      if (encoded == null) continue;
+      try {
+        await writeEncodedComments(
+          encoded,
+          from: [file.parent.path],
+          folder: folder,
+          base: base,
+          title: entry.showTitle,
+          check: check,
+          requireAll: true,
+        );
+      } on MissingCommentImage catch (e) {
+        if (kDebugMode) debugPrint('comments not copied: $e');
+        return null;
+      }
+      return file.path;
+    }
+    return null;
+  }
+
+  /// [encoded] written as [base]'s comments in [folder], [title] its own:
+  /// the image files it points at that [folder] lacks are copied over
+  /// first, each from the first of the folders [from] that has it; then
+  /// the file, whole or not at all. [requireAll] (a copy's): one that none
+  /// of [from] has throws [MissingCommentImage] before the file is written
+  /// (a sync passes over such: old ones gone missing before it).
+  ///
+  /// The folders are listed once each, not asked file by file (review 2
+  /// item 7: thousands of images times 82 parts); [listings] keeps them
+  /// for the parts of one sync.
+  static Future<void> writeEncodedComments(
+    EncodedComments encoded, {
+    required List<String> from,
+    required String folder,
+    required String base,
+    required String title,
+    void Function()? check,
+    bool requireAll = false,
+    Map<String, Set<String>>? listings,
+  }) async {
+    listings ??= {};
+    // the names in <dir>/comments_images, listed once per folder
+    Set<String> listed(String dir) =>
+        listings![path.normalize(dir)] ??= _imageNames(dir);
+    final mine = listed(folder);
+    final sources = [
+      for (final dir in from)
+        if (!path.equals(dir, folder)) dir,
+    ];
+    for (final rel in encoded.files) {
+      final dst = LocalComments.inside(folder, rel);
+      if (dst == null) continue;
+      final parts = path.split(path.normalize(rel));
+      // under comments_images, as written: found in the listings;
+      // anything else is asked for file by file
+      final name = parts.length == 2 && parts.first == CommentImages.dirName
+          ? parts.last
+          : null;
+      bool has(String dir) {
+        if (name != null) return listed(dir).contains(name);
+        final f = LocalComments.inside(dir, rel);
+        return f != null && File(f).existsSync();
+      }
+
+      if (has(folder)) continue;
+      final srcDir = sources.firstWhereOrNull(has);
+      final src = srcDir == null ? null : LocalComments.inside(srcDir, rel);
+      if (src == null) {
+        if (requireAll) throw MissingCommentImage(rel);
+        continue;
+      }
+      check?.call();
+      final target = File(dst);
+      // not recursive above it: the video's folder must be there
+      await target.parent.create();
+      final part = '$dst.part';
+      try {
+        await File(src).copy(part);
+        await File(part).rename(dst);
+        if (name != null) mine.add(name);
+      } on FileSystemException catch (e) {
+        try {
+          await File(part).delete();
+        } catch (_) {}
+        // gone meanwhile (its part deleted): as if it was not there
+        if (requireAll && !File(src).existsSync()) {
+          throw MissingCommentImage('$rel ($e)');
+        }
+        rethrow;
+      }
+    }
+    check?.call();
+    await writeChunksAtomic(
+      File(path.join(folder, '$base$commentsSuffix')),
+      encoded.chunks(title),
+    );
+  }
+
+  static Set<String> _imageNames(String dir) {
+    try {
+      return {
+        for (final e in Directory(
+          path.join(dir, CommentImages.dirName),
+        ).listSync())
+          if (e is File) path.basename(e.path),
+      };
+    } on FileSystemException {
+      return {};
+    }
   }
 
   static Future<Map<String, Object?>> _withReplies(
@@ -440,31 +788,42 @@ abstract final class DownloadExtras {
     return (await json)..['replies'] = await saved;
   }
 
-  static Future<List<ReplyInfo>> _replies(
+  /// [root]'s replies, up to [wanted]; `complete` false when a request
+  /// failed on the way ([strict]: it throws instead).
+  static Future<({List<ReplyInfo> replies, bool complete})> _replies(
     int oid,
     int root,
     int wanted,
-    void Function() check,
-  ) async {
+    void Function() check, {
+    bool strict = false,
+  }) async {
     final out = <ReplyInfo>[];
     String? offset;
     while (out.length < wanted) {
       await Future.delayed(const Duration(milliseconds: 200));
       check();
-      final res = await ReplyGrpc.detailList(
-        oid: oid,
-        root: root,
-        rpid: 0,
-        mode: Mode.MAIN_LIST_HOT,
-        offset: offset,
-      );
-      if (res is! Success<DetailListReply>) break;
+      final res =
+          await (detailListForTest?.call(root, offset) ??
+              ReplyGrpc.detailList(
+                oid: oid,
+                root: root,
+                rpid: 0,
+                mode: Mode.MAIN_LIST_HOT,
+                offset: offset,
+              ));
+      if (res is! Success<DetailListReply>) {
+        if (strict) {
+          SyncWall.check(res);
+          throw StateError('replies of $root: $res');
+        }
+        return (replies: out, complete: false);
+      }
       final page = res.response;
       out.addAll(page.root.replies);
       offset = page.paginationReply.nextOffset;
       if (page.root.replies.isEmpty || offset.isEmpty) break;
     }
-    return out;
+    return (replies: out, complete: true);
   }
 
   /// [images] saves the comment's avatar (a thumbnail), pictures and emotes
@@ -596,6 +955,13 @@ abstract final class DownloadExtras {
     }
     return out;
   }
+
+  /// [xmlToDanmaku], all or nothing, read as XML (download-sync review 4
+  /// item 3, review 5 item 1: a sync keeps what it reads as the old set
+  /// and writes it back, so it must read what the file says or fail):
+  /// [_StrictDanmakuXml]. Null when anything in it is not understood.
+  static List<DanmakuElem>? xmlToDanmakuStrict(String xml) =>
+      _StrictDanmakuXml(xml).read();
 
   static final _xmlEntity = RegExp(r'&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-z]+);');
 
@@ -765,6 +1131,267 @@ abstract final class DownloadExtras {
   static String _safe(String s) => s.replaceAll(RegExp(r'[\\/:*?"<>|\s]'), '_');
 }
 
+/// A danmaku XML read strictly ([DownloadExtras.xmlToDanmakuStrict],
+/// download-sync review 5 item 1), without an XML package: what such a file
+/// can hold is read as XML reads it — comments (skipped, a `<d>` in one
+/// too), CDATA sections (their text as it is), the five named entities and
+/// character references, attributes in either quote — and anything else
+/// (a DOCTYPE, another entity, an element it does not know, a `<d>`
+/// without a `p` that reads, text outside the elements) fails the read.
+/// Failing is always safe here (the files are left alone); misreading is
+/// not.
+class _StrictDanmakuXml {
+  _StrictDanmakuXml(this._s);
+
+  final String _s;
+  int _i = 0;
+
+  /// The elements beside the danmaku in bilibili's files (and ours).
+  static const _meta = {
+    'chatserver',
+    'chatid',
+    'mission',
+    'maxlimit',
+    'state',
+    'real_name',
+    'source',
+  };
+
+  static final _name = RegExp(r'[A-Za-z_][A-Za-z0-9_.\-]*');
+
+  List<DanmakuElem>? read() {
+    try {
+      return _document();
+    } on FormatException {
+      return null;
+    }
+  }
+
+  Never _fail() => throw const FormatException('not understood');
+
+  bool _at(String text) => _s.startsWith(text, _i);
+
+  void _spaces() {
+    while (_i < _s.length && ' \t\r\n'.contains(_s[_i])) {
+      _i++;
+    }
+  }
+
+  /// Spaces and comments between elements.
+  void _between() {
+    while (true) {
+      _spaces();
+      if (!_at('<!--')) return;
+      _comment();
+    }
+  }
+
+  void _comment() {
+    final end = _s.indexOf('-->', _i + 4);
+    // `--` is not allowed inside one
+    if (end < 0 || _s.substring(_i + 4, end).contains('--')) _fail();
+    _i = end + 3;
+  }
+
+  List<DanmakuElem> _document() {
+    if (_at('﻿')) _i++;
+    if (_at('<?xml')) {
+      final end = _s.indexOf('?>', _i);
+      if (end < 0) _fail();
+      _i = end + 2;
+    }
+    _between();
+    final root = _startTag();
+    if (root.name != 'i' || root.empty) _fail();
+    final out = <DanmakuElem>[];
+    while (true) {
+      _between();
+      if (_at('</')) {
+        _endTag('i');
+        break;
+      }
+      final tag = _startTag();
+      final text = tag.empty ? '' : _text(tag.name);
+      if (tag.name == 'd') {
+        out.add(_danmaku(tag.attributes['p'] ?? _fail(), text));
+      } else if (!_meta.contains(tag.name)) {
+        _fail();
+      }
+    }
+    _between();
+    if (_i != _s.length) _fail();
+    return out;
+  }
+
+  ({String name, Map<String, String> attributes, bool empty}) _startTag() {
+    if (!_at('<') || _at('</') || _at('<!') || _at('<?')) _fail();
+    _i++;
+    final name = _readName();
+    final attributes = <String, String>{};
+    while (true) {
+      final before = _i;
+      _spaces();
+      if (_at('/>')) {
+        _i += 2;
+        return (name: name, attributes: attributes, empty: true);
+      }
+      if (_at('>')) {
+        _i++;
+        return (name: name, attributes: attributes, empty: false);
+      }
+      // attributes are set apart by spaces
+      if (_i == before) _fail();
+      final attribute = _readName();
+      _spaces();
+      if (!_at('=')) _fail();
+      _i++;
+      _spaces();
+      final quote = _i < _s.length ? _s[_i] : '';
+      if (quote != '"' && quote != "'") _fail();
+      final end = _s.indexOf(quote, _i + 1);
+      if (end < 0) _fail();
+      final raw = _s.substring(_i + 1, end);
+      if (raw.contains('<') || attributes.containsKey(attribute)) _fail();
+      attributes[attribute] = _decode(raw);
+      _i = end + 1;
+    }
+  }
+
+  String _readName() {
+    final m = _name.matchAsPrefix(_s, _i);
+    if (m == null) _fail();
+    _i = m.end;
+    return m[0]!;
+  }
+
+  void _endTag(String name) {
+    _i += 2;
+    if (_readName() != name) _fail();
+    _spaces();
+    if (!_at('>')) _fail();
+    _i++;
+  }
+
+  /// An element's text up to its end tag: characters, references, CDATA
+  /// and comments; no element inside it.
+  String _text(String name) {
+    final b = StringBuffer();
+    while (true) {
+      if (_i >= _s.length) _fail();
+      if (_at('<![CDATA[')) {
+        final end = _s.indexOf(']]>', _i + 9);
+        if (end < 0) _fail();
+        b.write(_s.substring(_i + 9, end));
+        _i = end + 3;
+      } else if (_at('<!--')) {
+        _comment();
+      } else if (_at('</')) {
+        _endTag(name);
+        return b.toString();
+      } else if (_at('<')) {
+        _fail();
+      } else {
+        final next = _s.indexOf('<', _i);
+        if (next < 0) _fail();
+        final raw = _s.substring(_i, next);
+        if (raw.contains(']]>')) _fail();
+        b.write(_decode(raw));
+        _i = next;
+      }
+    }
+  }
+
+  /// [raw] with its references read; one it does not know fails.
+  String _decode(String raw) {
+    final b = StringBuffer();
+    var j = 0;
+    while (true) {
+      final amp = raw.indexOf('&', j);
+      if (amp < 0) {
+        b.write(raw.substring(j));
+        return b.toString();
+      }
+      b.write(raw.substring(j, amp));
+      final semi = raw.indexOf(';', amp);
+      if (semi < 0) _fail();
+      b.write(_reference(raw.substring(amp + 1, semi)));
+      j = semi + 1;
+    }
+  }
+
+  String _reference(String ref) {
+    switch (ref) {
+      case 'lt':
+        return '<';
+      case 'gt':
+        return '>';
+      case 'amp':
+        return '&';
+      case 'quot':
+        return '"';
+      case 'apos':
+        return "'";
+    }
+    final code = ref.startsWith('#x')
+        ? int.tryParse(ref.substring(2), radix: 16)
+        : ref.startsWith('#') && ref.length > 1
+        ? int.tryParse(ref.substring(1))
+        : null;
+    // a character XML allows
+    if (code == null ||
+        !(code == 0x9 ||
+            code == 0xA ||
+            code == 0xD ||
+            (code >= 0x20 && code <= 0xD7FF) ||
+            (code >= 0xE000 && code <= 0xFFFD) ||
+            (code >= 0x10000 && code <= 0x10FFFF))) {
+      _fail();
+    }
+    return String.fromCharCode(code);
+  }
+
+  /// A `<d>`: its `p` read whole (time a number; mode, size, colour, and
+  /// the send time, pool and weight when there, whole numbers).
+  DanmakuElem _danmaku(String attribute, String text) {
+    final p = attribute.split(',');
+    if (p.length < 4) _fail();
+    final seconds = double.tryParse(p[0]);
+    int whole(String v) => int.tryParse(v) ?? _fail();
+    if (seconds == null) _fail();
+    return DanmakuElem(
+      progress: (seconds * 1000).round(),
+      mode: whole(p[1]),
+      fontsize: whole(p[2]),
+      color: whole(p[3]),
+      ctime: p.length > 4 ? Int64(whole(p[4])) : null,
+      pool: p.length > 5 ? whole(p[5]) : null,
+      midHash: p.length > 6 ? p[6] : null,
+      idStr: p.length > 7 ? p[7] : null,
+      weight: p.length > 8 ? whole(p[8]) : null,
+      content: text,
+    );
+  }
+}
+
+/// The video's comments are closed ([DownloadExtras.commentsClosedCodes]):
+/// there are none to save, and nothing failed.
+class CommentsClosed implements Exception {
+  const CommentsClosed();
+
+  @override
+  String toString() => 'comments closed';
+}
+
+/// A comment image a copy of comments needs is not there to copy.
+class MissingCommentImage implements Exception {
+  const MissingCommentImage(this.file);
+
+  final String file;
+
+  @override
+  String toString() => 'missing comment image $file';
+}
+
 class _Cancelled implements Exception {
   const _Cancelled();
 
@@ -780,7 +1407,7 @@ class _Cancelled implements Exception {
 /// another they were most of the time comments took — hundreds of avatars
 /// and emotes for 200 comments.
 class CommentImages {
-  CommentImages(this.folder, {this.cancelled});
+  CommentImages(this.folder, {this.cancelled, this.stopAtWall = false});
 
   static const dirName = 'comments_images';
 
@@ -791,6 +1418,14 @@ class CommentImages {
   /// Once true (the entry was deleted), the ones still waiting are not
   /// fetched.
   final bool Function()? cancelled;
+
+  /// A sync's (review 1, item 4): an image answered with HTTP 412 is a
+  /// risk-control wall — [walled], and the ones still waiting are not
+  /// fetched.
+  final bool stopAtWall;
+
+  /// An image was answered with HTTP 412 ([stopAtWall] only).
+  bool walled = false;
 
   final _done = <String, Future<String?>>{};
   int saved = 0;
@@ -819,7 +1454,7 @@ class CommentImages {
       await turn.future;
     }
     try {
-      if (cancelled?.call() ?? false) return null;
+      if (walled || (cancelled?.call() ?? false)) return null;
       return await _fetch(url);
     } finally {
       if (_waiting.isNotEmpty) {
@@ -848,6 +1483,11 @@ class CommentImages {
       }
       result = '$dirName/$name';
     } catch (e) {
+      if (stopAtWall &&
+          e is DioException &&
+          DownloadSync.isWall(e.response?.statusCode)) {
+        walled = true;
+      }
       if (kDebugMode) debugPrint('comment image $url: $e');
     }
     return result;

@@ -21,11 +21,52 @@ Future<bool> writeTextAtomic(
   File file,
   String text, {
   bool replace = true,
+}) => _writeAtomic(
+  file,
+  (part) => part.writeAsString(text, flush: true),
+  replace: replace,
+);
+
+/// [writeTextAtomic] for bytes (download sync: `danmaku.pb`, which a
+/// playing app reads, must never be found torn).
+Future<bool> writeBytesAtomic(
+  File file,
+  List<int> bytes, {
+  bool replace = true,
+}) => _writeAtomic(
+  file,
+  (part) => part.writeAsBytes(bytes, flush: true),
+  replace: replace,
+);
+
+/// [writeBytesAtomic] for [chunks] written one after another (comments:
+/// one encoded body for every part, review 2 item 7; nothing joined in
+/// memory first).
+Future<bool> writeChunksAtomic(
+  File file,
+  List<List<int>> chunks, {
+  bool replace = true,
+}) => _writeAtomic(file, (part) async {
+  final raf = await part.open(mode: FileMode.write);
+  try {
+    for (final chunk in chunks) {
+      await raf.writeFrom(chunk);
+    }
+    await raf.flush();
+  } finally {
+    await raf.close();
+  }
+}, replace: replace);
+
+Future<bool> _writeAtomic(
+  File file,
+  Future<void> Function(File part) write, {
+  required bool replace,
 }) async {
   final part = File('${file.path}.part');
   var reserved = false;
   try {
-    await part.writeAsString(text, flush: true);
+    await write(part);
     for (var wait = 50; ; wait *= 2) {
       try {
         if (!replace && !reserved) {
