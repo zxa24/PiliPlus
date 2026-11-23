@@ -454,6 +454,14 @@ class BiliDownloadEntryInfo extends DownloadEntry {
     for (final MapEntry(:key, :value) in disk.entries) {
       if (!ownKeys.contains(key)) out[key] = value;
     }
+    // a 合集 record this build cannot read (a later one's): kept as it is,
+    // not taken for none (review 5 item 8)
+    final record = disk[UgcSeasonRecord.jsonKey];
+    if (ugcSeason == null &&
+        record != null &&
+        UgcSeasonRecord.tryParse(record) == null) {
+      out[UgcSeasonRecord.jsonKey] = record;
+    }
     return out;
   }
 }

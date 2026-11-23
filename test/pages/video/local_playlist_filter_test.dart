@@ -39,7 +39,6 @@ class _Elsewhere extends DownloadEntry {
 DownloadPageInfo group(String id, List<DownloadEntry> entries) =>
     DownloadPageInfo(
       pageId: id,
-      dirPaths: {id},
       title: id,
       cover: '',
       sortKey: 0,

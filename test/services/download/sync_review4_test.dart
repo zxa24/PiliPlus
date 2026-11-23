@@ -70,7 +70,6 @@ class _Net implements SyncNetwork {
 
 DownloadPageInfo _page(List<DownloadEntry> entries) => DownloadPageInfo(
   pageId: entries.first.groupId,
-  dirPaths: {for (final e in entries) e.pageDirPath},
   title: entries.first.groupTitle,
   cover: '',
   sortKey: 0,

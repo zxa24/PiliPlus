@@ -956,32 +956,12 @@ abstract final class DownloadExtras {
     return out;
   }
 
-  /// Every opening `<d` tag of a danmaku XML.
-  static final _xmlDanmakuOpen = RegExp(r'<d[\s>/]');
-
-  /// [xmlToDanmaku], all or nothing (download-sync review 4 item 3: a
-  /// sync keeps what it reads as the old set and writes it back): null
-  /// unless the file is whole (its root closed) and every `<d>` in it
-  /// reads, its time a number and its mode, size and colour too.
-  static List<DanmakuElem>? xmlToDanmakuStrict(String xml) {
-    if (!xml.contains('<i') || !xml.trimRight().endsWith('</i>')) return null;
-    final matches = _xmlDanmaku.allMatches(xml).toList();
-    if (_xmlDanmakuOpen.allMatches(xml).length != matches.length) return null;
-    final out = <DanmakuElem>[];
-    for (final m in matches) {
-      final p = (m.group(1) ?? m.group(2)!).split(',');
-      if (p.length < 4 ||
-          double.tryParse(p[0]) == null ||
-          [p[1], p[2], p[3]].any((v) => int.tryParse(v) == null) ||
-          (p.length > 4 && int.tryParse(p[4]) == null) ||
-          (p.length > 5 && int.tryParse(p[5]) == null) ||
-          (p.length > 8 && int.tryParse(p[8]) == null)) {
-        return null;
-      }
-    }
-    out.addAll(xmlToDanmaku(xml));
-    return out.length == matches.length ? out : null;
-  }
+  /// [xmlToDanmaku], all or nothing, read as XML (download-sync review 4
+  /// item 3, review 5 item 1: a sync keeps what it reads as the old set
+  /// and writes it back, so it must read what the file says or fail):
+  /// [_StrictDanmakuXml]. Null when anything in it is not understood.
+  static List<DanmakuElem>? xmlToDanmakuStrict(String xml) =>
+      _StrictDanmakuXml(xml).read();
 
   static final _xmlEntity = RegExp(r'&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-z]+);');
 
@@ -1149,6 +1129,248 @@ abstract final class DownloadExtras {
       .replaceAll(RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F]'), '');
 
   static String _safe(String s) => s.replaceAll(RegExp(r'[\\/:*?"<>|\s]'), '_');
+}
+
+/// A danmaku XML read strictly ([DownloadExtras.xmlToDanmakuStrict],
+/// download-sync review 5 item 1), without an XML package: what such a file
+/// can hold is read as XML reads it — comments (skipped, a `<d>` in one
+/// too), CDATA sections (their text as it is), the five named entities and
+/// character references, attributes in either quote — and anything else
+/// (a DOCTYPE, another entity, an element it does not know, a `<d>`
+/// without a `p` that reads, text outside the elements) fails the read.
+/// Failing is always safe here (the files are left alone); misreading is
+/// not.
+class _StrictDanmakuXml {
+  _StrictDanmakuXml(this._s);
+
+  final String _s;
+  int _i = 0;
+
+  /// The elements beside the danmaku in bilibili's files (and ours).
+  static const _meta = {
+    'chatserver',
+    'chatid',
+    'mission',
+    'maxlimit',
+    'state',
+    'real_name',
+    'source',
+  };
+
+  static final _name = RegExp(r'[A-Za-z_][A-Za-z0-9_.\-]*');
+
+  List<DanmakuElem>? read() {
+    try {
+      return _document();
+    } on FormatException {
+      return null;
+    }
+  }
+
+  Never _fail() => throw const FormatException('not understood');
+
+  bool _at(String text) => _s.startsWith(text, _i);
+
+  void _spaces() {
+    while (_i < _s.length && ' \t\r\n'.contains(_s[_i])) {
+      _i++;
+    }
+  }
+
+  /// Spaces and comments between elements.
+  void _between() {
+    while (true) {
+      _spaces();
+      if (!_at('<!--')) return;
+      _comment();
+    }
+  }
+
+  void _comment() {
+    final end = _s.indexOf('-->', _i + 4);
+    // `--` is not allowed inside one
+    if (end < 0 || _s.substring(_i + 4, end).contains('--')) _fail();
+    _i = end + 3;
+  }
+
+  List<DanmakuElem> _document() {
+    if (_at('﻿')) _i++;
+    if (_at('<?xml')) {
+      final end = _s.indexOf('?>', _i);
+      if (end < 0) _fail();
+      _i = end + 2;
+    }
+    _between();
+    final root = _startTag();
+    if (root.name != 'i' || root.empty) _fail();
+    final out = <DanmakuElem>[];
+    while (true) {
+      _between();
+      if (_at('</')) {
+        _endTag('i');
+        break;
+      }
+      final tag = _startTag();
+      final text = tag.empty ? '' : _text(tag.name);
+      if (tag.name == 'd') {
+        out.add(_danmaku(tag.attributes['p'] ?? _fail(), text));
+      } else if (!_meta.contains(tag.name)) {
+        _fail();
+      }
+    }
+    _between();
+    if (_i != _s.length) _fail();
+    return out;
+  }
+
+  ({String name, Map<String, String> attributes, bool empty}) _startTag() {
+    if (!_at('<') || _at('</') || _at('<!') || _at('<?')) _fail();
+    _i++;
+    final name = _readName();
+    final attributes = <String, String>{};
+    while (true) {
+      final before = _i;
+      _spaces();
+      if (_at('/>')) {
+        _i += 2;
+        return (name: name, attributes: attributes, empty: true);
+      }
+      if (_at('>')) {
+        _i++;
+        return (name: name, attributes: attributes, empty: false);
+      }
+      // attributes are set apart by spaces
+      if (_i == before) _fail();
+      final attribute = _readName();
+      _spaces();
+      if (!_at('=')) _fail();
+      _i++;
+      _spaces();
+      final quote = _i < _s.length ? _s[_i] : '';
+      if (quote != '"' && quote != "'") _fail();
+      final end = _s.indexOf(quote, _i + 1);
+      if (end < 0) _fail();
+      final raw = _s.substring(_i + 1, end);
+      if (raw.contains('<') || attributes.containsKey(attribute)) _fail();
+      attributes[attribute] = _decode(raw);
+      _i = end + 1;
+    }
+  }
+
+  String _readName() {
+    final m = _name.matchAsPrefix(_s, _i);
+    if (m == null) _fail();
+    _i = m.end;
+    return m[0]!;
+  }
+
+  void _endTag(String name) {
+    _i += 2;
+    if (_readName() != name) _fail();
+    _spaces();
+    if (!_at('>')) _fail();
+    _i++;
+  }
+
+  /// An element's text up to its end tag: characters, references, CDATA
+  /// and comments; no element inside it.
+  String _text(String name) {
+    final b = StringBuffer();
+    while (true) {
+      if (_i >= _s.length) _fail();
+      if (_at('<![CDATA[')) {
+        final end = _s.indexOf(']]>', _i + 9);
+        if (end < 0) _fail();
+        b.write(_s.substring(_i + 9, end));
+        _i = end + 3;
+      } else if (_at('<!--')) {
+        _comment();
+      } else if (_at('</')) {
+        _endTag(name);
+        return b.toString();
+      } else if (_at('<')) {
+        _fail();
+      } else {
+        final next = _s.indexOf('<', _i);
+        if (next < 0) _fail();
+        final raw = _s.substring(_i, next);
+        if (raw.contains(']]>')) _fail();
+        b.write(_decode(raw));
+        _i = next;
+      }
+    }
+  }
+
+  /// [raw] with its references read; one it does not know fails.
+  String _decode(String raw) {
+    final b = StringBuffer();
+    var j = 0;
+    while (true) {
+      final amp = raw.indexOf('&', j);
+      if (amp < 0) {
+        b.write(raw.substring(j));
+        return b.toString();
+      }
+      b.write(raw.substring(j, amp));
+      final semi = raw.indexOf(';', amp);
+      if (semi < 0) _fail();
+      b.write(_reference(raw.substring(amp + 1, semi)));
+      j = semi + 1;
+    }
+  }
+
+  String _reference(String ref) {
+    switch (ref) {
+      case 'lt':
+        return '<';
+      case 'gt':
+        return '>';
+      case 'amp':
+        return '&';
+      case 'quot':
+        return '"';
+      case 'apos':
+        return "'";
+    }
+    final code = ref.startsWith('#x')
+        ? int.tryParse(ref.substring(2), radix: 16)
+        : ref.startsWith('#') && ref.length > 1
+        ? int.tryParse(ref.substring(1))
+        : null;
+    // a character XML allows
+    if (code == null ||
+        !(code == 0x9 ||
+            code == 0xA ||
+            code == 0xD ||
+            (code >= 0x20 && code <= 0xD7FF) ||
+            (code >= 0xE000 && code <= 0xFFFD) ||
+            (code >= 0x10000 && code <= 0x10FFFF))) {
+      _fail();
+    }
+    return String.fromCharCode(code);
+  }
+
+  /// A `<d>`: its `p` read whole (time a number; mode, size, colour, and
+  /// the send time, pool and weight when there, whole numbers).
+  DanmakuElem _danmaku(String attribute, String text) {
+    final p = attribute.split(',');
+    if (p.length < 4) _fail();
+    final seconds = double.tryParse(p[0]);
+    int whole(String v) => int.tryParse(v) ?? _fail();
+    if (seconds == null) _fail();
+    return DanmakuElem(
+      progress: (seconds * 1000).round(),
+      mode: whole(p[1]),
+      fontsize: whole(p[2]),
+      color: whole(p[3]),
+      ctime: p.length > 4 ? Int64(whole(p[4])) : null,
+      pool: p.length > 5 ? whole(p[5]) : null,
+      midHash: p.length > 6 ? p[6] : null,
+      idStr: p.length > 7 ? p[7] : null,
+      weight: p.length > 8 ? whole(p[8]) : null,
+      content: text,
+    );
+  }
 }
 
 /// The video's comments are closed ([DownloadExtras.commentsClosedCodes]):

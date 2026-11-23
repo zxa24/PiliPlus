@@ -62,7 +62,7 @@ void main() {
       final group = pages.first;
       expect(group.title, '夹具合集');
       expect(group.entries, hasLength(3));
-      expect(group.dirPaths, hasLength(2));
+      expect({for (final e in group.entries) e.pageDirPath}, hasLength(2));
       final sorted = [...group.entries]
         ..sort((a, b) => a.sortKey.compareTo(b.sortKey));
       expect(sorted.map((e) => identical(e, other)).first, isTrue);

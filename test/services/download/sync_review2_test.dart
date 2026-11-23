@@ -142,7 +142,6 @@ Map<String, Object?> _c(
 DownloadPageInfo _page(String id, List<DownloadEntry> entries) =>
     DownloadPageInfo(
       pageId: id,
-      dirPaths: {for (final e in entries) e.pageDirPath},
       title: id,
       cover: '',
       sortKey: 0,

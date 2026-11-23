@@ -889,6 +889,10 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   static String _folderKey(String entryDirPath) =>
       path.normalize(entryDirPath).toLowerCase();
 
+  /// Entry folders [_createDownload] is making, until their records are
+  /// written ([_folderKey]s): their page folder stays (review 5 item 6).
+  final _creatingDirs = <String>{};
+
   /// Entry folders [addDownload] is writing (between its checks and the
   /// queue), by [_folderKey].
   final _adding = <String>{};
@@ -947,6 +951,7 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     }
     entry.status = DownloadStatus.wait;
     waitDownloadQueue.add(entry);
+    _syncUncancel(key);
     if (curDownload.value?.status.isDownloading != true) {
       startDownload(entry);
     }
@@ -1026,12 +1031,18 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
 
   Future<void> _createDownload(BiliDownloadEntryInfo entry) async {
     final entryDir = await _getDownloadEntryDir(entry);
-    final entryJsonFile = File(path.join(entryDir.path, _entryFile));
-    // a record already there (another client's): its own keys stay
-    // (review 2 item 6)
-    await entryJsonFile.writeAsString(
-      jsonEncode(entry.toJsonOver(_BiliPlatform.readRecord(entryJsonFile))),
-    );
+    try {
+      await DownloadService.createGateForTest?.call();
+      final entryJsonFile = File(path.join(entryDir.path, _entryFile));
+      // a record already there (another client's): its own keys stay
+      // (review 2 item 6)
+      await entryJsonFile.writeAsString(
+        jsonEncode(entry.toJsonOver(_BiliPlatform.readRecord(entryJsonFile))),
+      );
+    } finally {
+      _creatingDirs.remove(_folderKey(entryDir.path));
+    }
+    _syncUncancel(entry.key);
     entry
       ..pageDirPath = entryDir.parent.path
       ..entryDirPath = entryDir.path
@@ -1072,8 +1083,10 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
       final moved = path.join(root, aside);
       try {
         await page.rename(moved);
-        // the download that exported it still points at the old place
-        for (final e in downloadList) {
+        // the download that exported it still points at the old place (a
+        // copy: the saves wait, the list can change meanwhile, review 5
+        // item 4)
+        for (final e in [...downloadList]) {
           if (e.mergedPath case final merged?
               when path.isWithin(page.path, merged)) {
             e.mergedPath = path.join(
@@ -1091,8 +1104,17 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
       }
     }
     final pageDir = Directory(path.join(root, dirName, pageDirName));
-    if (!pageDir.existsSync()) {
-      await pageDir.create(recursive: true);
+    // in use from now until its record is written ([_createDownload]): a
+    // delete meanwhile keeps the page folder (review 5 item 6)
+    final key = _folderKey(pageDir.path);
+    _creatingDirs.add(key);
+    try {
+      if (!pageDir.existsSync()) {
+        await pageDir.create(recursive: true);
+      }
+    } catch (_) {
+      _creatingDirs.remove(key);
+      rethrow;
     }
     return pageDir;
   }
@@ -1272,6 +1294,38 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   /// The aid of each key a run has queued since the runs began: whether a
   /// part of a video is still queued (review 4 item 5).
   final _syncAidOf = <DownloadKey, int>{};
+
+  /// The run each queued key belongs to: a run's cleanup takes only its own
+  /// (review 5 item 3).
+  final _syncQueuedBy = <DownloadKey, Object>{};
+
+  /// How often each key was cancelled (deleted) since the runs began: a
+  /// download of it again clears the cancel only if none came since
+  /// (review 5 item 7).
+  final _syncCancelGen = <DownloadKey, int>{};
+
+  /// When a sync's last video ended (its last request), whichever run: the
+  /// next waits [DownloadSync.pauseBetween] from it (review 5 item 5).
+  DateTime? _syncLastRequestAt;
+
+  /// A new download of [key] (deleted while runs went on): synced again
+  /// once it is listed, no longer passed over as deleted (review 5 item
+  /// 7) — once nothing of the deleted one is being written or synced.
+  void _syncUncancel(DownloadKey key) {
+    if (!_syncCancelled.contains(key)) return;
+    final gen = _syncCancelGen[key] ?? 0;
+    Future.wait([
+      ?_syncPartWrites[key],
+      if (_syncCurrentKey == key) ?_syncCurrentJob,
+    ]).then((_) {
+      if ((_syncCancelGen[key] ?? 0) == gen) _syncCancelled.remove(key);
+    });
+  }
+
+  /// Tests only: waited for before each copy a sync reads its comments
+  /// back from (review 5 item 4: the list changed meanwhile).
+  @visibleForTesting
+  static Future<void> Function()? syncReadBackGateForTest;
 
   /// Tests only: whether a sync holds [avid]'s merged comments in memory
   /// now (they are let go once no part of it is queued).
@@ -1468,8 +1522,22 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   /// Tests only: [_getDownloadEntryDir] (bilibili's folder, an old export
   /// in its way moved aside).
   @visibleForTesting
-  Future<Directory> entryDirForTest(BiliDownloadEntryInfo entry) =>
-      _getDownloadEntryDir(entry);
+  Future<Directory> entryDirForTest(BiliDownloadEntryInfo entry) async {
+    final dir = await _getDownloadEntryDir(entry);
+    _creatingDirs.remove(_folderKey(dir.path));
+    return dir;
+  }
+
+  /// Tests only: [_createDownload], as a download from the video page
+  /// makes one.
+  @visibleForTesting
+  Future<void> createDownloadForTest(BiliDownloadEntryInfo entry) =>
+      _createDownload(entry);
+
+  /// Tests only: waited for between [_createDownload]'s folder and its
+  /// record (a delete then sees the folder still empty).
+  @visibleForTesting
+  static Future<void> Function()? createGateForTest;
 
   /// Tests only: an entry saved the way the downloads save it.
   @visibleForTesting
@@ -1935,7 +2003,12 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     // awaited (as an extras job is, below)
     if (_syncRuns > 0) {
       _syncCancelled.add(key);
+      _syncCancelGen[key] = (_syncCancelGen[key] ?? 0) + 1;
+      _syncQueuedBy.remove(key);
       if (syncState.value.queued.remove(key)) syncState.refresh();
+      // the last part of a video waiting gone: its comments let go of
+      // (review 5 item 2)
+      _releaseSyncedBodies();
       // a sync of another part writing into this one's folders
       await _syncPartWrites[key];
       if (_syncCurrentKey == key) await _syncCurrentJob;
@@ -2383,6 +2456,14 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     if (path.equals(pageDir.path, entryDir.path) ||
         !path.isWithin(downloadPath, pageDir.path) ||
         !pageDir.existsSync()) {
+      return;
+    }
+    // a folder being made in it (its record not written yet): kept
+    // (review 5 item 6)
+    final pageKey = _folderKey(pageDir.path);
+    if ([..._creatingDirs, ..._adding].any(
+      (dir) => path.isWithin(pageKey, dir),
+    )) {
       return;
     }
     try {

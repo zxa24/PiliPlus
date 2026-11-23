@@ -19,7 +19,11 @@ extension _SyncRun on DownloadService {
           e,
     ];
     if (todo.isEmpty) return Future.value();
+    // this run's own registrations: its cleanup removes only these (review
+    // 5 item 3)
+    final run = Object();
     for (final e in todo) {
+      _syncQueuedBy[e.key] = run;
       state
         ..queued.add(e.key)
         ..finished.remove(e.key);
@@ -40,7 +44,7 @@ extension _SyncRun on DownloadService {
     // (review 3 item 10)
     final wallGen = _syncWallGen;
     final job = _extrasQueue = _extrasQueue
-        .then((_) => _syncRun(todo, wallGen))
+        .then((_) => _syncRun(todo, wallGen, run))
         .catchError((Object e) {
           EventLog.add('download', 'sync run failed: $e');
         });
@@ -71,7 +75,11 @@ extension _SyncRun on DownloadService {
     return listed;
   }
 
-  Future<void> _syncRun(List<BiliDownloadEntryInfo> todo, int wallGen) async {
+  Future<void> _syncRun(
+    List<BiliDownloadEntryInfo> todo,
+    int wallGen,
+    Object run,
+  ) async {
     final network =
         DownloadService.syncNetworkForTest ?? _BiliSyncNetwork(this);
     final pauses =
@@ -85,7 +93,18 @@ extension _SyncRun on DownloadService {
     // once per video: its answer for the 合集 (its comments: once across
     // the runs, [_syncedComments])
     final views = <int, Map<String, dynamic>?>{};
-    var done = 0, failed = 0, gone = 0, started = false;
+    var done = 0, failed = 0, gone = 0;
+    // [key] out of the queue, if this run queued it (another may have since,
+    // review 5 item 3); an aid none of whose parts is left waiting lets go
+    // of its comments (review 5 item 2)
+    void unqueue(DownloadKey key) {
+      if (identical(_syncQueuedBy[key], run)) {
+        _syncQueuedBy.remove(key);
+        state.queued.remove(key);
+      }
+      _releaseSyncedBodies();
+    }
+
     // a wall met since this run was queued (another run's): dropped, that
     // run has said so
     bool walled() => _syncWallGen != wallGen;
@@ -95,24 +114,27 @@ extension _SyncRun on DownloadService {
         if (walled()) break;
         final key = original.key;
         if (_syncCancelled.contains(key)) {
-          state.queued.remove(key);
+          unqueue(key);
           syncState.refresh();
           continue;
         }
-        if (started) await Future<void>.delayed(pauses.between);
+        // the pause since the last request of any run, not only of this
+        // one (review 5 item 5)
+        if (_syncLastRequestAt case final last?) {
+          final wait = pauses.between - DateTime.now().difference(last);
+          if (wait > Duration.zero) await Future<void>.delayed(wait);
+        }
         // deleted during the pause, or the list read again meanwhile
         final entry = _listedAs(original);
         if (walled() || _syncCancelled.contains(key) || entry == null) {
           if (entry == null && !_syncCancelled.contains(key)) gone++;
-          state.queued.remove(key);
+          unqueue(key);
           syncState.refresh();
           continue;
         }
-        started = true;
-        state
-          ..queued.remove(key)
-          ..current = key
-          ..step = null;
+        state.current = key;
+        unqueue(key);
+        state.step = null;
         syncState.refresh();
         final job = _syncOne(entry, network, views, pauses.requests);
         _syncCurrentKey = key;
@@ -124,25 +146,33 @@ extension _SyncRun on DownloadService {
           wall = e;
           _syncWallGen++;
           EventLog.add('download', '${entry.logLabel}: sync stopped: $e');
+        } on _FolderGone {
+          // gone without a delete (a drive unplugged): failed, not deleted
+          // (review 5 item 10)
+          failed++;
+          EventLog.add('download', '${entry.logLabel}: sync failed: no folder');
         } on _SyncCancelled {
           // deleted: nothing more written for it
         } catch (e) {
           failed++;
           EventLog.add('download', '${entry.logLabel}: sync failed: $e');
         } finally {
+          _syncLastRequestAt = DateTime.now();
           _syncCurrentKey = null;
           _syncCurrentJob = null;
           state
             ..current = null
             ..step = null
             ..finished.add(key);
+          _releaseSyncedBodies();
           syncState.refresh();
         }
       }
     } finally {
       // whatever ended it, nothing of this run is left waiting or running
-      // (review 1 item 10)
-      state.queued.removeAll(keys);
+      // (review 1 item 10); another run's registrations of the same keys
+      // stay (review 5 item 3)
+      keys.forEach(unqueue);
       if (keys.contains(state.current)) {
         state
           ..current = null
@@ -156,6 +186,8 @@ extension _SyncRun on DownloadService {
         _syncCancelled.clear();
         _syncedComments.clear();
         _syncAidOf.clear();
+        _syncQueuedBy.clear();
+        _syncCancelGen.clear();
       }
       syncState.refresh();
     }
@@ -196,9 +228,9 @@ extension _SyncRun on DownloadService {
     Duration pause,
   ) async {
     void check() {
-      if (_syncCancelled.contains(entry.key) ||
-          !Directory(entry.entryDirPath).existsSync()) {
-        throw const _SyncCancelled();
+      if (_syncCancelled.contains(entry.key)) throw const _SyncCancelled();
+      if (!Directory(entry.entryDirPath).existsSync()) {
+        throw const _FolderGone();
       }
     }
 
@@ -411,7 +443,7 @@ extension _SyncRun on DownloadService {
       }
       return await _fetchComments(entry, parts, network, check, pause);
     } finally {
-      _releaseSyncedBody(entry.avid);
+      _releaseSyncedBodies();
     }
   }
 
@@ -455,7 +487,10 @@ extension _SyncRun on DownloadService {
     if (comments == null) return null;
     return failed +
         await _writeSyncedComments(synced, comments, toWrite, [
-          for (final p in parts) path.dirname(p.mergedPath!),
+          // as in [_fetchComments]: not those whose comments did not read
+          // (review 5 item 9)
+          for (final p in parts)
+            if (!synced.unreadable.contains(p.key)) path.dirname(p.mergedPath!),
         ], check);
   }
 
@@ -463,23 +498,31 @@ extension _SyncRun on DownloadService {
   /// let go once no part of the video is queued, review 4 item 5): the
   /// first copy whose content is still [synced]'s; null when none is.
   Future<EncodedComments?> _syncedBodyFromParts(_SyncedComments synced) async {
-    for (final e in downloadList.whereType<BiliDownloadEntryInfo>()) {
+    // a copy: the list can change during the reads (review 5 item 4)
+    for (final e in [...downloadList.whereType<BiliDownloadEntryInfo>()]) {
       if (!synced.written.contains(e.key)) continue;
       final file = DownloadExtras.commentsFileOf(e);
       if (file == null || !file.existsSync()) continue;
+      await DownloadService.syncReadBackGateForTest?.call();
       final encoded = await CommentFiles.reencode(file.path);
       if (encoded != null && encoded.hash == synced.hash) return encoded;
     }
     return null;
   }
 
-  /// [avid]'s merged comments let go of once no part of it is queued (only
-  /// what is needed to tell its parts apart is kept, review 4 item 5).
-  void _releaseSyncedBody(int avid) {
-    final synced = _syncedComments[avid];
-    if (synced == null) return;
-    final queued = syncState.value.queued;
-    if (!queued.any((key) => _syncAidOf[key] == avid)) synced.comments = null;
+  /// The merged comments of each video none of whose parts is queued or
+  /// being synced let go of (only what tells its parts apart is kept,
+  /// review 4 item 5); called whenever a key leaves the queue or ends
+  /// (review 5 item 2: also one that skips the comments, is cancelled or
+  /// deleted, or fails).
+  void _releaseSyncedBodies() {
+    final state = syncState.value;
+    final waiting = {
+      for (final key in [...state.queued, ?state.current]) ?_syncAidOf[key],
+    };
+    for (final MapEntry(key: avid, value: synced) in _syncedComments.entries) {
+      if (!waiting.contains(avid)) synced.comments = null;
+    }
   }
 
   /// The video's comments fetched, merged with its [parts]' files, and
@@ -726,6 +769,12 @@ final class _SyncedComments {
 
 final class _SyncCancelled implements Exception {
   const _SyncCancelled();
+}
+
+/// The entry's folder is gone without a delete (a drive unplugged): it
+/// stops like a cancel, and counts as a failure (review 5 item 10).
+final class _FolderGone extends _SyncCancelled {
+  const _FolderGone();
 }
 
 /// A part of the video being synced is being deleted: nothing more is

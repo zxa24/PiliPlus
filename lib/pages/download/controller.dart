@@ -165,11 +165,9 @@ List<DownloadPageInfo> buildDownloadPages(
     final pageId = entry.groupId;
     if (byId[pageId] case final page?) {
       page.entries.add(entry);
-      page.dirPaths.add(entry.pageDirPath);
     } else {
       final created = DownloadPageInfo(
         pageId: pageId,
-        dirPaths: {entry.pageDirPath},
         title: entry.groupTitle,
         cover: entry.cover,
         sortKey: entry.sortKey,
