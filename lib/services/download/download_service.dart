@@ -13,7 +13,7 @@ import 'dart:math' as math;
 
 import 'package:PiliPlus/common/constants.dart';
 import 'package:PiliPlus/grpc/bilibili/community/service/dm/v1.pb.dart'
-    show DmSegMobileReply;
+    show DanmakuElem, DmSegMobileReply;
 import 'package:PiliPlus/grpc/dm.dart';
 import 'package:PiliPlus/grpc/grpc_req.dart';
 import 'package:PiliPlus/http/api.dart';
@@ -1256,14 +1256,17 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   /// from the queueing to the end, pauses included).
   int _syncRuns = 0;
 
-  /// A run met a risk-control wall: the runs queued behind it are dropped
-  /// (review 1 item 10); reset once none is left.
-  bool _syncWalled = false;
+  /// How many risk-control walls the runs have met: a run queued before a
+  /// wall is dropped (review 1 item 10), one queued after it runs (review
+  /// 3 item 10).
+  int _syncWallGen = 0;
 
-  /// The videos (aids) whose comments a sync has done since the runs began
-  /// (review 2 item 17: once across runs queued back to back, as within
-  /// one); cleared when none is left.
-  final _syncCommentsDone = <int>{};
+  /// The comments a sync has merged since the runs began, by aid, and the
+  /// parts that got them (review 2 item 17, review 3 item 6): another part
+  /// of the video, listed meanwhile or not written then, gets them without
+  /// another fetch. Only a fetch and merge that succeeded is kept; cleared
+  /// when no run is left.
+  final _syncedComments = <int, _SyncedComments>{};
 
   /// A sync writing into a part's folders now, by the part (review 1 item
   /// 8: a delete of that part waits for it).
@@ -1908,7 +1911,7 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
         final BiliDownloadEntryInfo from,
         final BiliDownloadEntryInfo to,
       )) {
-        to.takeSeasonOf(from);
+        to.takeRecordStateOf(from);
       }
     }
     _scheduleComments(listed);
@@ -2148,12 +2151,6 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   static String exportFolderName(String name) =>
       _internalPageName.hasMatch(name) ? '$name (视频)' : name;
 
-  /// Internal page folders hold only entry folders; a folder with files at
-  /// its top level is an export (or the user's own) that happens to carry
-  /// the page folder's name.
-  static bool _isForeignFolder(Directory dir) => dir.listSync().any(
-    (e) => e is File && !_isOsClutter(path.basename(e.path)),
-  );
 
   /// Whether [dir] is an export of this app (not just a folder with files
   /// that happens to be named like an avid / season, which may be the
@@ -2283,22 +2280,7 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     await _cancelExtras(entry.key);
     if (deleteExported) await _deleteMerged(entry);
     await _savesDone(entry);
-    final downloadDir = Directory(entry.pageDirPath);
-    // the download folder may have changed since this entry was listed: a
-    // path outside the configured root is not ours to remove
-    if (downloadDir.existsSync() &&
-        path.isWithin(downloadPath, entry.entryDirPath)) {
-      // a page folder that is also an export folder (made before exports
-      // avoided internal names) keeps the export's files
-      if (!await downloadDir.lengthGte(2) && !_isForeignFolder(downloadDir)) {
-        await downloadDir.tryDel(recursive: true);
-      } else {
-        final entryDir = Directory(entry.entryDirPath);
-        if (entryDir.existsSync()) {
-          await entryDir.tryDel(recursive: true);
-        }
-      }
-    }
+    await _removeEntryFolder(entry);
     if (refresh) {
       flagNotifier.refresh();
     }
@@ -2312,8 +2294,11 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     _releaseExtras();
     // pages of one video share the folder: a page still downloading or
     // merging must be stopped first, or it recreates what is deleted here
-    for (final entry in [...downloadList, ...waitDownloadQueue]) {
-      if (entry.pageDirPath != pageDirPath) continue;
+    final inPage = [
+      for (final entry in [...downloadList, ...waitDownloadQueue])
+        if (entry.pageDirPath == pageDirPath) entry,
+    ];
+    for (final entry in inPage) {
       if (_mergingKeys.contains(entry.key)) {
         _mergeDeletedKeys.add(entry.key);
       }
@@ -2329,20 +2314,11 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
       await _savesDone(entry);
     }
     waitDownloadQueue.removeWhere((e) => e.pageDirPath == pageDirPath);
-    final pageDir = Directory(pageDirPath);
-    // as in [deleteDownload]: never remove a folder outside the configured
-    // download root (the root can change while this page is listed)
-    if (path.isWithin(downloadPath, pageDirPath)) {
-      if (pageDir.existsSync() && _isForeignFolder(pageDir)) {
-        // also an export folder: remove only the downloads inside it
-        for (final e in pageDir.listSync()) {
-          if (e is Directory && isEntryDir(e, tmp: false)) {
-            await e.tryDel(recursive: true);
-          }
-        }
-      } else {
-        await pageDir.tryDel(recursive: true);
-      }
+    // the listed ones' folders only: a record there the list could not
+    // read (another platform's, a broken one) stays, and so does the page
+    // folder then (review 3 item 1)
+    for (final entry in inPage) {
+      await _removeEntryFolder(entry);
     }
     downloadList.removeWhere((e) => e.pageDirPath == pageDirPath);
     if (curDownload.value == null) nextDownload();
@@ -2352,41 +2328,54 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   }
 
   /// LibrePili: deletes one group of the list ([entries], which can span
-  /// several page folders: a 合集, feature-logs/download-sync design §1.2).
-  /// A page folder that holds nothing listed but [entries] goes whole, as
-  /// [deletePage] removes it; one that also holds a listed entry outside
-  /// them keeps that one ([entries] there are deleted one by one).
+  /// several page folders: a 合集, feature-logs/download-sync design §1.2),
+  /// entry by entry: only their own folders go, and a page folder only
+  /// once nothing else is left in it ([_removeEntryFolder], review 3 item
+  /// 1) — a part still queued there, or a record the list could not read,
+  /// keeps it.
   Future<void> deleteGroup(
     List<DownloadEntry> entries, {
     bool refresh = true,
     bool deleteExported = false,
   }) async {
-    final keys = {for (final e in entries) e.key};
-    final folders = {for (final e in entries) e.pageDirPath};
-    for (final folder in folders) {
-      // one still queued there (a part downloading) shares it too: the
-      // whole folder's delete would stop it (review 2 item 14)
-      final shared = [...downloadList, ...waitDownloadQueue].any(
-        (e) => e.pageDirPath == folder && !keys.contains(e.key),
+    for (final entry in [...entries]) {
+      await deleteDownload(
+        entry: entry,
+        removeList: true,
+        refresh: false,
+        deleteExported: deleteExported,
       );
-      if (!shared) {
-        await deletePage(
-          pageDirPath: folder,
-          refresh: false,
-          deleteExported: deleteExported,
-        );
-        continue;
-      }
-      for (final entry in [...entries.where((e) => e.pageDirPath == folder)]) {
-        await deleteDownload(
-          entry: entry,
-          removeList: true,
-          refresh: false,
-          deleteExported: deleteExported,
-        );
-      }
     }
     if (refresh) flagNotifier.refresh();
+  }
+
+  /// [entry]'s own folder deleted, then its page folder when nothing but
+  /// what the OS drops into folders is left there (review 3 item 1: never
+  /// a sibling the list does not hold — a record it could not read,
+  /// another platform's). Never outside the configured download root (it
+  /// can change while the entry is listed); a page folder that is also an
+  /// export folder (made before exports avoided internal names) keeps the
+  /// export's files.
+  Future<void> _removeEntryFolder(DownloadEntry entry) async {
+    if (!path.isWithin(downloadPath, entry.entryDirPath)) return;
+    final entryDir = Directory(entry.entryDirPath);
+    if (entryDir.existsSync()) await entryDir.tryDel(recursive: true);
+    final pageDir = Directory(entry.pageDirPath);
+    if (path.equals(pageDir.path, entryDir.path) ||
+        !path.isWithin(downloadPath, pageDir.path) ||
+        !pageDir.existsSync()) {
+      return;
+    }
+    try {
+      final left = pageDir.listSync();
+      if (left.every(
+        (e) => e is File && _isOsClutter(path.basename(e.path)),
+      )) {
+        await pageDir.tryDel(recursive: true);
+      }
+    } on FileSystemException {
+      // gone meanwhile, or not ours to list: left as it is
+    }
   }
 
   Future<void> cancelDownload({

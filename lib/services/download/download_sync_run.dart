@@ -30,8 +30,11 @@ extension _SyncRun on DownloadService {
     _syncRuns++;
     syncState.refresh();
     // a run that fails is caught here: the chain behind it always goes on
+    // a wall met after this is queued drops it; one met before does not
+    // (review 3 item 10)
+    final wallGen = _syncWallGen;
     final job = _extrasQueue = _extrasQueue
-        .then((_) => _syncRun(todo))
+        .then((_) => _syncRun(todo, wallGen))
         .catchError((Object e) {
           EventLog.add('download', 'sync run failed: $e');
         });
@@ -53,7 +56,16 @@ extension _SyncRun on DownloadService {
     return null;
   }
 
-  Future<void> _syncRun(List<BiliDownloadEntryInfo> todo) async {
+  /// [entry] as listed now ([_listedAs]), with what this app changed on
+  /// [entry] carried over when the list made a new object for it (review 3
+  /// item 4: a save of the new one must not write the old state).
+  BiliDownloadEntryInfo? _relisted(BiliDownloadEntryInfo entry) {
+    final listed = _listedAs(entry);
+    listed?.takeRecordStateOf(entry);
+    return listed;
+  }
+
+  Future<void> _syncRun(List<BiliDownloadEntryInfo> todo, int wallGen) async {
     final network =
         DownloadService.syncNetworkForTest ?? _BiliSyncNetwork(this);
     final pauses =
@@ -65,16 +77,16 @@ extension _SyncRun on DownloadService {
     final state = syncState.value;
     final keys = {for (final e in todo) e.key};
     // once per video: its answer for the 合集 (its comments: once across
-    // the runs, [_syncCommentsDone])
+    // the runs, [_syncedComments])
     final views = <int, Map<String, dynamic>?>{};
     var done = 0, failed = 0, gone = 0, started = false;
-    // a wall met before this run began (another run's): dropped, that run
-    // has said so
-    final dropped = _syncWalled;
+    // a wall met since this run was queued (another run's): dropped, that
+    // run has said so
+    bool walled() => _syncWallGen != wallGen;
     SyncWall? wall;
     try {
       for (final original in todo) {
-        if (_syncWalled) break;
+        if (walled()) break;
         final key = original.key;
         if (_syncCancelled.contains(key)) {
           state.queued.remove(key);
@@ -84,7 +96,7 @@ extension _SyncRun on DownloadService {
         if (started) await Future<void>.delayed(pauses.between);
         // deleted during the pause, or the list read again meanwhile
         final entry = _listedAs(original);
-        if (_syncWalled || _syncCancelled.contains(key) || entry == null) {
+        if (walled() || _syncCancelled.contains(key) || entry == null) {
           if (entry == null && !_syncCancelled.contains(key)) gone++;
           state.queued.remove(key);
           syncState.refresh();
@@ -104,7 +116,7 @@ extension _SyncRun on DownloadService {
           done++;
         } on SyncWall catch (e) {
           wall = e;
-          _syncWalled = true;
+          _syncWallGen++;
           EventLog.add('download', '${entry.logLabel}: sync stopped: $e');
         } on _SyncCancelled {
           // deleted: nothing more written for it
@@ -136,30 +148,40 @@ extension _SyncRun on DownloadService {
       if (--_syncRuns == 0) {
         state.finished.clear();
         _syncCancelled.clear();
-        _syncCommentsDone.clear();
-        _syncWalled = false;
+        _syncedComments.clear();
       }
       syncState.refresh();
     }
     flagNotifier.refresh();
-    if (dropped) return;
     final toast = DownloadService.toastForTest ?? SmartDialog.showToast;
     if (wall != null) {
       toast('触发风控，同步已停止（已完成$done个）');
       return;
     }
+    if (walled()) return;
     toast(
       [
-        if (failed > 0) '同步完成，$failed项失败' else '同步完成',
+        // none got through (all deleted, gone or failed): not 「完成」
+        // (review 3 item 11)
+        if (done == 0)
+          failed > 0 ? '同步失败' : '未同步任何视频'
+        else if (failed > 0)
+          '同步完成，$failed项失败'
+        else
+          '同步完成',
         if (gone > 0) '$gone个已不在列表中',
       ].join('，'),
     );
   }
 
-  /// [entry]'s danmaku, its video's comments (unless another part did them
-  /// since the runs began: [_syncCommentsDone], by aid) and its 合集.
-  /// Returns how many writes failed (each leaves its files as they were);
-  /// throws [SyncWall] at a wall, [_SyncCancelled] once [entry] is deleted.
+  /// [entry]'s danmaku, its video's comments (fetched once since the runs
+  /// began: [_syncedComments]) and its 合集. Returns how many writes failed
+  /// (each leaves its files as they were); throws [SyncWall] at a wall,
+  /// [_SyncCancelled] once [entry] is deleted.
+  ///
+  /// [entry] is looked up in the list again after each wait ([live]): a
+  /// re-read of the list meanwhile makes a new object, which takes what
+  /// this sync changed (review 3 item 4).
   Future<int> _syncOne(
     BiliDownloadEntryInfo entry,
     SyncNetwork network,
@@ -172,6 +194,9 @@ extension _SyncRun on DownloadService {
         throw const _SyncCancelled();
       }
     }
+
+    var current = entry;
+    BiliDownloadEntryInfo live() => current = _relisted(current) ?? current;
 
     var failed = 0;
     Future<void> step(String name, Future<int> Function() body) async {
@@ -190,24 +215,17 @@ extension _SyncRun on DownloadService {
       }
     }
 
-    await step('弹幕', () => _syncDanmaku(entry, network, check, pause));
+    await step('弹幕', () => _syncDanmaku(live, network, check, pause));
     // the comments need the folder beside the video (design §1.3: none
     // without one); one video's parts share them (D2)
-    if (entry.mergedPath != null && _syncCommentsDone.add(entry.avid)) {
-      try {
-        await Future<void>.delayed(pause);
-        await step('评论', () => _syncComments(entry, network, check));
-      } on _SyncCancelled {
-        // this part deleted meanwhile: another part of the video does them
-        // (review 2 item 10)
-        _syncCommentsDone.remove(entry.avid);
-        rethrow;
-      }
+    if (entry.mergedPath != null) {
+      await step('评论', () => _syncComments(live, network, check, pause));
     }
     if (entry.ep == null) {
       if (!views.containsKey(entry.avid)) await Future<void>.delayed(pause);
-      await step('合集', () => _syncSeason(entry, network, check, views));
+      await step('合集', () => _syncSeason(live(), network, check, views));
     }
+    live();
     return failed;
   }
 
@@ -238,11 +256,12 @@ extension _SyncRun on DownloadService {
   /// or are wanted. A rewrite that fails counts as a failure, the other is
   /// still tried; the next sync writes them again (review 1 item 6).
   Future<int> _syncDanmaku(
-    BiliDownloadEntryInfo entry,
+    BiliDownloadEntryInfo Function() live,
     SyncNetwork network,
     void Function() check,
     Duration pause,
   ) async {
+    var entry = live();
     var firstRequest = true;
     final fresh = await network.danmaku(entry, () async {
       check();
@@ -252,22 +271,26 @@ extension _SyncRun on DownloadService {
     });
     check();
     final file = File(path.join(entry.entryDirPath, PathUtils.danmakuName));
-    // an old file that cannot be read is not written over
+    // an old file that cannot be read is not written over; without one,
+    // the `.danmaku.xml` beside the video holds what was saved (review 3
+    // item 9)
     final old = file.existsSync()
         ? DmSegMobileReply.fromBuffer(await file.readAsBytes())
-        : DmSegMobileReply();
+        : DmSegMobileReply(elems: await _savedXmlDanmaku(entry));
     final merged = DownloadSync.mergeDanmaku(old, fresh);
     check();
     await writeBytesAtomic(file, merged.writeToBuffer());
     var failed = 0;
-    if (entry.danmakuCount != merged.elems.length) {
-      entry.danmakuCount = merged.elems.length;
+    // saved until a save gets it on disk (review 3 item 7)
+    entry = live()..setDanmakuCount(merged.elems.length);
+    if (entry.recordUnsaved) {
       try {
         await _saveEntry(entry);
       } catch (e) {
         failed++;
         EventLog.add('download', '${entry.logLabel}: count not saved: $e');
       }
+      entry = live();
     }
     // the files beside the video, where there are or are wanted
     final video = entry.mergedPath;
@@ -297,7 +320,7 @@ extension _SyncRun on DownloadService {
     );
     if (failed == 0) {
       try {
-        await DownloadExtras.writeInfo(entry, folder, strict: true);
+        await DownloadExtras.writeInfo(live(), folder, strict: true);
       } catch (e) {
         // counted; the next sync writes it again (review 2 item 4)
         failed++;
@@ -308,6 +331,29 @@ extension _SyncRun on DownloadService {
       }
     }
     return failed;
+  }
+
+  /// The danmaku of [entry]'s `.danmaku.xml` beside its video, none when
+  /// there is no such file. Throws when it holds danmaku that do not read:
+  /// it is not written over then.
+  Future<List<DanmakuElem>> _savedXmlDanmaku(
+    BiliDownloadEntryInfo entry,
+  ) async {
+    final video = entry.mergedPath;
+    if (video == null) return const [];
+    final xml = File(
+      path.join(
+        path.dirname(video),
+        '${path.basenameWithoutExtension(video)}${DownloadExtras.xmlSuffix}',
+      ),
+    );
+    if (!xml.existsSync()) return const [];
+    final text = await xml.readAsString();
+    final elems = DownloadExtras.xmlToDanmaku(text);
+    if (elems.isEmpty && text.contains('<d ')) {
+      throw FormatException('danmaku not read: ${xml.path}');
+    }
+    return elems;
   }
 
   /// The listed parts of [entry]'s video (it among them).
@@ -325,80 +371,151 @@ extension _SyncRun on DownloadService {
   /// D2). A part whose comments file cannot be read for the merge is left
   /// as it is and counted (review 1 item 1). Returns the failures.
   ///
-  /// At the cost of one video, not one per part (review 2 item 7): the
-  /// parts' files are told apart by their heads ([CommentFiles.head]),
-  /// copies of one file read once; reading, merging and encoding run off
-  /// the UI thread, once; every part is written from the same bytes.
+  /// At the cost of one video, not one per part (review 2 item 7): read,
+  /// merged and encoded off the UI thread, once, a copy of a content read
+  /// before passed over ([CommentFiles.merge], review 3 item 2); every
+  /// part written from the same bytes, every readable part's images a
+  /// source (review 3 item 3).
+  ///
+  /// Once merged, the result is kept for the session ([_syncedComments],
+  /// review 3 item 6): a part that has not got it yet (listed since, or
+  /// its write failed) gets it with no fetch — unless it holds comments of
+  /// its own that differ, which are fetched and merged again then.
   Future<int> _syncComments(
-    BiliDownloadEntryInfo entry,
+    BiliDownloadEntryInfo Function() live,
     SyncNetwork network,
     void Function() check,
+    Duration pause,
   ) async {
+    final entry = live();
     final parts = [
       for (final p in _partsOf(entry))
         if (p.mergedPath case final video? when File(video).parent.existsSync())
           p,
     ];
     if (parts.isEmpty) return 0;
-    final folder = path.dirname(parts.first.mergedPath!);
-    final fresh = await network.comments(entry, folder, check, () {
-      try {
-        check();
-        return false;
-      } on _SyncCancelled {
-        return true;
+    if (_syncedComments[entry.avid] case final synced?) {
+      final missing = [
+        for (final p in parts)
+          if (!synced.written.contains(p.key)) p,
+      ];
+      var differs = false;
+      for (final p in missing) {
+        final file = DownloadExtras.commentsFileOf(p)!;
+        if (!file.existsSync()) continue;
+        if (await CommentFiles.contentHashOf(file.path) !=
+            synced.comments.hash) {
+          differs = true;
+          break;
+        }
       }
-    });
-    check();
-    // the parts' files, one per distinct content, newest first
-    final byContent =
-        <String, ({String file, DateTime at, List<DownloadKey> parts})>{};
-    for (final p in parts) {
-      final file = DownloadExtras.commentsFileOf(p)!;
-      if (!file.existsSync()) continue;
-      final head = CommentFiles.head(file);
-      final same = head?.sameAs ?? file.path;
-      final at = head?.fetchedAt ?? DateTime.fromMillisecondsSinceEpoch(0);
-      (byContent[same] ??= (file: file.path, at: at, parts: [])).parts.add(
-        p.key,
-      );
+      check();
+      if (!differs) {
+        return _writeSyncedComments(synced, missing, [
+          for (final p in parts) path.dirname(p.mergedPath!),
+        ], check);
+      }
     }
-    final distinct = byContent.values.toList()
-      ..sort((a, b) => b.at.compareTo(a.at));
+    await Future<void>.delayed(pause);
+    check();
+    // its images go into this part's folder: a delete of it waits for them
+    // and stops them (review 3 item 5)
+    final target = parts.first;
+    void guard() {
+      check();
+      if (_syncCancelled.contains(target.key)) throw const _PartCancelled();
+    }
+
+    final folder = path.dirname(target.mergedPath!);
+    final List<Map<String, Object?>> fresh;
+    try {
+      fresh = await _partWrite(
+        target,
+        () => network.comments(entry, folder, guard, () {
+          try {
+            guard();
+            return false;
+          } catch (_) {
+            return true;
+          }
+        }),
+      );
+    } on _PartCancelled {
+      // that part is being deleted: nothing merged, the video's next part
+      // does them
+      return 0;
+    }
+    // deleted as the fetch ended: its images went with it
+    if (_syncCancelled.contains(target.key)) return 0;
+    check();
+    // the parts' files, the newest first
+    final saved = <({String file, DateTime at, BiliDownloadEntryInfo part})>[
+      for (final p in parts)
+        if (DownloadExtras.commentsFileOf(p)! case final file
+            when file.existsSync())
+          (
+            file: file.path,
+            at:
+                CommentFiles.head(file)?.fetchedAt ??
+                DateTime.fromMillisecondsSinceEpoch(0),
+            part: p,
+          ),
+    ]..sort((a, b) => b.at.compareTo(a.at));
     final fields = DownloadExtras.commentsJson(entry, const [])
       ..remove('title')
       ..remove('count')
       ..remove('comments');
     final merged = await CommentFiles.merge(
       fresh: fresh,
-      files: [for (final d in distinct) d.file],
+      files: [for (final s in saved) s.file],
       fields: fields,
     );
     check();
     final unreadable = <DownloadKey>{
-      for (final d in distinct)
-        if (merged.unreadable.contains(d.file)) ...d.parts,
+      for (final s in saved)
+        if (merged.unreadable.contains(s.file)) s.part.key,
     };
-    for (final d in distinct) {
-      if (merged.unreadable.contains(d.file)) {
-        EventLog.add('download', '${d.file}: comments kept as they are');
-      }
+    for (final file in merged.unreadable) {
+      EventLog.add('download', '$file: comments kept as they are');
     }
+    final synced = _syncedComments[entry.avid] = _SyncedComments(
+      merged.comments,
+    );
+    // every part's images, but those whose comments did not read
     final from = [
       folder,
-      for (final d in distinct)
-        if (!merged.unreadable.contains(d.file)) path.dirname(d.file),
+      for (final p in parts)
+        if (!unreadable.contains(p.key)) path.dirname(p.mergedPath!),
     ];
+    return unreadable.length +
+        await _writeSyncedComments(
+          synced,
+          [
+            for (final p in parts)
+              if (!unreadable.contains(p.key)) p,
+          ],
+          from,
+          check,
+        );
+  }
+
+  /// [synced] written to each of [parts] beside its video (images taken
+  /// from [from]); each written is remembered. Returns the failures.
+  Future<int> _writeSyncedComments(
+    _SyncedComments synced,
+    List<BiliDownloadEntryInfo> parts,
+    List<String> from,
+    void Function() check,
+  ) async {
     final listings = <String, Set<String>>{};
-    var failed = unreadable.length;
+    var failed = 0;
     for (final p in parts) {
-      if (unreadable.contains(p.key)) continue;
       final video = p.mergedPath!;
       try {
         await _partWrite(
           p,
           () => DownloadExtras.writeEncodedComments(
-            merged.comments,
+            synced.comments,
             from: from,
             folder: path.dirname(video),
             base: path.basenameWithoutExtension(video),
@@ -412,6 +529,7 @@ extension _SyncRun on DownloadService {
             },
           ),
         );
+        synced.written.add(p.key);
       } on _PartCancelled {
         // that part is being deleted: nothing more written into it
       } on _SyncCancelled {
@@ -452,19 +570,24 @@ extension _SyncRun on DownloadService {
       throw StateError('no answer for the video');
     }
     var failed = 0;
-    for (final p in _partsOf(entry)) {
-      if (p.ep != null || _syncCancelled.contains(p.key)) continue;
+    for (final part in _partsOf(entry)) {
+      // as listed now: the list can be read again during a save (review 3
+      // item 4)
+      final p = _relisted(part);
+      if (p == null || p.ep != null || _syncCancelled.contains(p.key)) {
+        continue;
+      }
       final before = p.ugcSeason;
       // the answer has none for it: a record only inferred is not saved
       if (DownloadExtras.takeSeason(p, view) == null) continue;
       p.inferredSeason = null;
-      if (p.ugcSeason == before && !p.seasonUnsaved && !p.infoUnwritten) {
+      if (p.ugcSeason == before && !p.recordUnsaved && !p.infoUnwritten) {
         continue;
       }
       check();
       try {
         await _partWrite(p, () async {
-          if (p.seasonUnsaved) await _saveEntry(p);
+          if (p.recordUnsaved) await _saveEntry(p);
           if (p.mergedPath case final video?
               when File(video).parent.existsSync()) {
             await DownloadExtras.writeInfo(
@@ -480,9 +603,19 @@ extension _SyncRun on DownloadService {
         failed++;
         EventLog.add('download', '${p.logLabel}: 合集 not saved: $e');
       }
+      _relisted(p);
     }
     return failed;
   }
+}
+
+/// A video's comments as a sync merged them, and the parts that got them
+/// ([DownloadService._syncedComments]).
+final class _SyncedComments {
+  _SyncedComments(this.comments);
+
+  final EncodedComments comments;
+  final written = <DownloadKey>{};
 }
 
 final class _SyncCancelled implements Exception {

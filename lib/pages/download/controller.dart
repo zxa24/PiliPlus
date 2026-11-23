@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:collection/collection.dart' show mergeSort;
+import 'package:collection/collection.dart' show mergeSort, minBy;
 
 import 'package:PiliPlus/models_new/download/bili_download_entry_info.dart';
 import 'package:PiliPlus/models_new/download/download_info.dart';
@@ -119,10 +119,12 @@ int carryChecked(
 /// LibrePili: the list's groups of [entries] (feature-logs/download-sync
 /// design §3.1): one per [DownloadEntry.groupId] — a video's parts, a
 /// bangumi season, a 合集's episodes over their several folders — in the
-/// order of [entries]. A group's entries are in [DownloadEntry.sortKey]
-/// order: the first (episode 1, part 1) gives its cover, title and badge,
-/// and stands for it in its menu (review 2 item 15). [badge]: the group's
-/// season badge.
+/// order of [entries]. A 合集's or a video's entries are in
+/// [DownloadEntry.sortKey] order: the first (episode 1, part 1) gives its
+/// cover, title and badge, and stands for it in its menu (review 2 item
+/// 15). A bangumi season's stay in the list's order, the first listed
+/// standing for it, its cover the first episode's, as before (review 3
+/// item 13). [badge]: the group's season badge.
 ///
 /// The parts of one video are in one 合集: a part without the record (one
 /// downloaded before it was kept) takes a sibling's, in memory only
@@ -168,6 +170,16 @@ List<DownloadPageInfo> buildDownloadPages(
   }
   for (final page in list) {
     if (page.entries.length < 2) continue;
+    // a bangumi season as before (review 3 item 13): its entries in the
+    // list's order, the first listed standing for it; its cover the first
+    // episode's
+    if (page.entries.first case BiliDownloadEntryInfo(ep: _?)) {
+      final first = minBy(page.entries, (e) => e.sortKey)!;
+      page
+        ..cover = first.cover
+        ..sortKey = first.sortKey;
+      continue;
+    }
     // stable: equal keys keep the list's order
     mergeSort(page.entries, compare: (a, b) => a.sortKey.compareTo(b.sortKey));
     final first = page.entries.first;

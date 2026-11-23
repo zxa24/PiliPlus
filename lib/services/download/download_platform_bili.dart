@@ -48,14 +48,14 @@ final class _BiliPlatform implements DownloadPlatform {
     entry as BiliDownloadEntryInfo;
     final entryJsonFile = File(path.join(entry.entryDirPath, recordFile));
     final tmp = File('${entryJsonFile.path}.tmp');
-    final seasonChanges = entry.seasonChanges;
+    final changes = entry.recordChanges;
     await tmp.writeAsString(
       jsonEncode(entry.toJsonOver(readRecord(entryJsonFile))),
       flush: true,
     );
     await _replaceWith(tmp, entryJsonFile.path);
-    // the 合集 as it was when written is on disk now (review 2 item 4)
-    entry.seasonSaved = seasonChanges;
+    // what it held when written is on disk now (review 2 item 4)
+    entry.recordSaved = changes;
   }
 
   /// [file] as a JSON object; null when it is not there or not one.

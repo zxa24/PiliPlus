@@ -29,6 +29,7 @@ import 'package:PiliPlus/services/download/download_service.dart';
 import 'package:PiliPlus/services/download/download_sync.dart';
 import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_key.dart';
+import 'package:crypto/crypto.dart' show Digest;
 import 'package:dio/dio.dart';
 import 'package:fixnum/fixnum.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -396,7 +397,8 @@ void main() {
     });
 
     test(
-      'copies of one file differ only in their title: the same head',
+      'copies of one file differ only in their title: the same content '
+      'hash (review 3 item 2)',
       () async {
         final encoded = await CommentFiles.encode({
           'format': 'librepili-comments-2',
@@ -415,7 +417,9 @@ void main() {
         final a = write('a.json', 'P1');
         final b = write('b.json', '第二个分P，一个长一些的标题');
         expect(jsonDecode(b.readAsStringSync())['title'], '第二个分P，一个长一些的标题');
-        expect(CommentFiles.head(a)!.sameAs, CommentFiles.head(b)!.sameAs);
+        Digest hash(File f) => CommentFiles.contentHash(f.readAsBytesSync());
+        expect(hash(a), hash(b));
+        expect(hash(a), encoded.hash);
         final other = await CommentFiles.encode({
           'format': 'librepili-comments-2',
           'fetchedAt': '2026-11-22T11:00:00.000',
@@ -426,10 +430,7 @@ void main() {
             ...other.chunks('P1')[0],
             ...other.chunks('P1')[1],
           ]);
-        expect(
-          CommentFiles.head(c)!.sameAs,
-          isNot(CommentFiles.head(a)!.sameAs),
-        );
+        expect(hash(c), isNot(hash(a)));
       },
     );
 
@@ -456,9 +457,9 @@ void main() {
 
   test('item 13: the 合集 carried to the entry a re-read listed', () {
     final from = fixtureEntry(listFixtures, fixtureP1)..setSeason(_record);
-    final to = fixtureEntry(listFixtures, fixtureP1)..takeSeasonOf(from);
+    final to = fixtureEntry(listFixtures, fixtureP1)..takeRecordStateOf(from);
     expect(to.ugcSeason, _record);
-    expect(to.seasonUnsaved, isTrue);
+    expect(to.recordUnsaved, isTrue);
   });
 
   test('item 15: a group\'s first entry is its first part', () {
@@ -555,7 +556,7 @@ void main() {
         await h.service.syncEntries([p2]);
         await settle();
         expect(h.toasts.last, '同步完成，2项失败');
-        expect(p2.seasonUnsaved, isTrue);
+        expect(p2.recordUnsaved, isTrue);
         expect(
           readEntryJson(
             h.root.path,
@@ -571,7 +572,7 @@ void main() {
           readEntryJson(h.root.path, fixtureP2)[UgcSeasonRecord.jsonKey],
           containsPair('id', 88),
         );
-        expect(p2.seasonUnsaved, isFalse);
+        expect(p2.recordUnsaved, isFalse);
       },
     );
 
@@ -627,7 +628,10 @@ void main() {
           jsonDecode(b.readAsStringSync())['title'],
         ),
       );
-      expect(CommentFiles.head(a)!.sameAs, CommentFiles.head(b)!.sameAs);
+      expect(
+        CommentFiles.contentHash(a.readAsBytesSync()),
+        CommentFiles.contentHash(b.readAsBytesSync()),
+      );
       // item 9: fetched first by a sync: saved over time from now on
       expect(jsonDecode(a.readAsStringSync())['firstFetchedAt'], isNotNull);
     });

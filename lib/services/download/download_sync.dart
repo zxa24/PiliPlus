@@ -19,10 +19,15 @@ abstract final class DownloadSync {
   static const pauseRequests = Duration(milliseconds: 200);
 
   /// What tells two danmaku apart (design §5.1): the id when there is one,
-  /// else its string form, else what it says and when.
+  /// else its string form (the same as the id when it is a number: a
+  /// `.danmaku.xml` keeps the id only as text, review 3 item 9), else what
+  /// it says and when.
   static String danmakuKey(DanmakuElem e) {
     if (e.id != 0) return 'i${e.id}';
-    if (e.idStr.isNotEmpty) return 's${e.idStr}';
+    if (e.idStr.isNotEmpty) {
+      final id = int.tryParse(e.idStr);
+      return id != null && id != 0 ? 'i$id' : 's${e.idStr}';
+    }
     return 'c${e.progress}|${e.mode}|${e.ctime}|${e.midHash}|${e.content}';
   }
 

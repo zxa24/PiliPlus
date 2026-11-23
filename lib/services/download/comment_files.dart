@@ -1,15 +1,19 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:PiliPlus/services/download/download_sync.dart';
+import 'package:crypto/crypto.dart' show Digest, md5;
 import 'package:flutter/foundation.dart' show compute;
 
 /// LibrePili: a saved comments file (`<base>.comments.json`) handled at the
 /// cost of one video, not one per part (feature-logs/download-sync, review
-/// 2 item 7): what picks a file reads only its head ([CommentsHead]); a
-/// file is parsed, merged and encoded off the UI thread ([compute]), once;
-/// the bytes encoded are written to every part ([EncodedComments]).
+/// 2 item 7): what orders and picks files reads only their heads
+/// ([CommentsHead]); files are read, hashed, merged and encoded off the UI
+/// thread ([compute]), once, a copy of a content read before passed over
+/// only when its hash says so ([contentHash], review 3 item 2); the bytes
+/// encoded are written to every part ([EncodedComments]).
 abstract final class CommentFiles {
   /// How much of a file [head] reads: the fields before `comments`.
   static const headBytes = 8192;
@@ -18,7 +22,6 @@ abstract final class CommentFiles {
   /// [headBytes] only; null when it cannot be read or holds none of them.
   static CommentsHead? head(File file) {
     try {
-      final length = file.lengthSync();
       final raf = file.openSync();
       final Uint8List bytes;
       try {
@@ -38,15 +41,11 @@ abstract final class CommentFiles {
       };
       final format = value('format');
       if (format == null) return null;
-      final title = string('title');
       return CommentsHead(
         format: format,
         fetchedAt: DateTime.tryParse(value('fetchedAt') ?? ''),
         firstFetchedAt: DateTime.tryParse(value('firstFetchedAt') ?? ''),
         partial: RegExp(r'"partial"\s*:\s*true').hasMatch(text),
-        length: length,
-        titleBytes: title == null ? 0 : utf8.encode(title).length,
-        rawFetchedAt: value('fetchedAt'),
       );
     } catch (_) {
       return null;
@@ -59,6 +58,11 @@ abstract final class CommentFiles {
   /// once: off the UI thread. [files]: the newest first; one read at a
   /// time, merged as it is read. Those that could not be read are
   /// returned, not merged (their parts are left as they are).
+  ///
+  /// A copy is passed over only when its content is that of a file read
+  /// before ([contentHash]: the same bytes but for its title; review 3
+  /// item 2): copies that only look alike (the same time and size) are
+  /// each read and merged.
   static Future<MergedComments> merge({
     required List<Map<String, Object?>> fresh,
     required List<String> files,
@@ -75,14 +79,32 @@ abstract final class CommentFiles {
   ) {
     var merged = DownloadSync.mergeComments(job.fresh, const []);
     final unreadable = <String>[];
+    // a content read before, and whether it read
+    final seen = <Digest, bool>{};
+    var parsed = 0;
     DateTime? first;
     for (final path in job.files) {
+      Uint8List bytes;
       try {
-        final read = readForMerge(File(path));
+        bytes = File(path).readAsBytesSync();
+      } catch (_) {
+        unreadable.add(path);
+        continue;
+      }
+      final hash = contentHash(bytes);
+      if (seen[hash] case final read?) {
+        if (!read) unreadable.add(path);
+        continue;
+      }
+      try {
+        parsed++;
+        final read = readForMergeBytes(bytes, path);
         merged = DownloadSync.mergeComments(merged, [read.comments]);
         final at = read.firstFetchedAt ?? read.fetchedAt;
         if (at != null && (first == null || at.isBefore(first))) first = at;
+        seen[hash] = true;
       } catch (_) {
+        seen[hash] = false;
         unreadable.add(path);
       }
     }
@@ -97,8 +119,48 @@ abstract final class CommentFiles {
         'comments': merged,
       }),
       unreadable: unreadable,
+      parsed: parsed,
     );
   }
+
+  /// The top-level `"title": "…"` of a comments file, in bytes (as Latin-1:
+  /// one character a byte; a UTF-8 sequence never holds `"` or `\`).
+  static final _titleBytes = RegExp(r'"title"\s*:\s*"(?:[^"\\]|\\.)*"');
+
+  /// A comments file's content but its title (each part's copy has its
+  /// own): two files with the same hash hold the same comments, whichever
+  /// layout and title (review 3 item 2). Computed off the UI thread (in
+  /// [merge]; [contentHashOf]).
+  static Digest contentHash(Uint8List bytes) {
+    final head = latin1.decode(
+      Uint8List.sublistView(bytes, 0, math.min(bytes.length, headBytes)),
+    );
+    final list = RegExp(r'"comments"\s*:').firstMatch(head);
+    final title = _titleBytes.firstMatch(
+      list == null ? head : head.substring(0, list.start),
+    );
+    final sink = _DigestSink();
+    final input = md5.startChunkedConversion(sink);
+    if (title == null) {
+      input.add(bytes);
+    } else {
+      input
+        ..add(Uint8List.sublistView(bytes, 0, title.start))
+        ..add(Uint8List.sublistView(bytes, title.end));
+    }
+    input.close();
+    return sink.value!;
+  }
+
+  /// [contentHash] of [file], off the UI thread; null when it cannot be
+  /// read.
+  static Future<Digest?> contentHashOf(String file) => compute((String f) {
+    try {
+      return contentHash(File(f).readAsBytesSync());
+    } catch (_) {
+      return null;
+    }
+  }, file);
 
   /// [file] encoded again without its title (a copy for another part):
   /// off the UI thread; null when it is not a format 2 file.
@@ -131,15 +193,24 @@ abstract final class CommentFiles {
     DateTime? fetchedAt,
     DateTime? firstFetchedAt,
   })
-  readForMerge(File file) {
-    final json = jsonDecode(file.readAsStringSync());
+  readForMerge(File file) =>
+      readForMergeBytes(file.readAsBytesSync(), file.path);
+
+  /// [readForMerge] of a file's [bytes] ([name] for the errors).
+  static ({
+    List<Map<String, Object?>> comments,
+    DateTime? fetchedAt,
+    DateTime? firstFetchedAt,
+  })
+  readForMergeBytes(Uint8List bytes, String name) {
+    final json = jsonDecode(utf8.decode(bytes));
     if (json is! Map ||
         !const {
           'librepili-comments-1',
           'librepili-comments-2',
         }.contains(json['format']) ||
         json['comments'] is! List) {
-      throw FormatException('not a comments file: ${file.path}');
+      throw FormatException('not a comments file: $name');
     }
     bool identified(Object? list) =>
         list is List &&
@@ -150,7 +221,7 @@ abstract final class CommentFiles {
               (c['replies'] == null || identified(c['replies'])),
         );
     if (!identified(json['comments'])) {
-      throw FormatException('a comment without its rpid: ${file.path}');
+      throw FormatException('a comment without its rpid: $name');
     }
     return (
       comments: [
@@ -170,37 +241,37 @@ class CommentsHead {
     required this.fetchedAt,
     required this.firstFetchedAt,
     required this.partial,
-    required this.length,
-    required this.titleBytes,
-    required this.rawFetchedAt,
   });
 
   final String format;
   final DateTime? fetchedAt;
   final DateTime? firstFetchedAt;
   final bool partial;
-
-  /// The file's size, and its title's (as written, quotes included).
-  final int length;
-  final int titleBytes;
-  final String? rawFetchedAt;
-
-  /// The same for copies of one file in several parts: they differ only in
-  /// their titles (a copy takes its part's). Null without `fetchedAt`
-  /// (such a file is read on its own).
-  String? get sameAs => switch (rawFetchedAt) {
-    final at? => '$at|${length - titleBytes}',
-    null => null,
-  };
 }
 
-typedef MergedComments = ({EncodedComments comments, List<String> unreadable});
+/// [CommentFiles.merge]'s result: the file, those that could not be read,
+/// and how many were read whole (copies of one content are read once).
+typedef MergedComments = ({
+  EncodedComments comments,
+  List<String> unreadable,
+  int parsed,
+});
+
+class _DigestSink implements Sink<Digest> {
+  Digest? value;
+
+  @override
+  void add(Digest data) => value = data;
+
+  @override
+  void close() {}
+}
 
 /// A comments file encoded once, without its title, and the image files it
 /// points at: each part's copy is [write]n from the same bytes, its own
 /// title in front.
 class EncodedComments {
-  EncodedComments._(this.body, this.files, this.count);
+  EncodedComments._(this.body, this.files, this.count) : hash = _hash(body);
 
   /// [json]'s fields but `title`, as `JsonEncoder.withIndent(' ')` writes
   /// them: `{` first.
@@ -211,6 +282,19 @@ class EncodedComments {
 
   /// How many comments.
   final int count;
+
+  /// [CommentFiles.contentHash] of every file [chunks] makes, whatever its
+  /// title: `{`, a newline and a space, then the `,` after the title.
+  final Digest hash;
+
+  static Digest _hash(Uint8List body) {
+    final sink = _DigestSink();
+    md5.startChunkedConversion(sink)
+      ..add(utf8.encode('{\n ,'))
+      ..add(Uint8List.sublistView(body, 1))
+      ..close();
+    return sink.value!;
+  }
 
   static EncodedComments encode(Map<String, Object?> json) {
     final comments = (json['comments'] as List).whereType<Map>();

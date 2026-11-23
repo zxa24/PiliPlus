@@ -77,6 +77,9 @@ class _DownloadDetailPageState extends State<DownloadDetailPage>
   /// The keys of the entries shown, to find them again.
   final _keys = <DownloadKey>{};
 
+  /// The title of the group shown: it follows the group (review 3 item 8).
+  late final _title = RxString(widget.title);
+
   void _loadList() {
     final pages = _controller.pages;
     final page =
@@ -87,6 +90,7 @@ class _DownloadDetailPageState extends State<DownloadDetailPage>
     final list = page?.entries?..sort((a, b) => a.sortKey.compareTo(b.sortKey));
     if (page != null && list != null) {
       _pageId = page.pageId;
+      _title.value = page.title;
       // the selection is carried over by key: the items are new objects
       if (enableMultiSelect.value) {
         final checked = {
@@ -154,7 +158,7 @@ class _DownloadDetailPageState extends State<DownloadDetailPage>
               ),
             ],
             child: AppBar(
-              title: Text(widget.title),
+              title: Text(_title.value),
               actions: [
                 IconButton(
                   tooltip: '多选',

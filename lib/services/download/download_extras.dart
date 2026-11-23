@@ -626,7 +626,6 @@ abstract final class DownloadExtras {
   }) async {
     final now = DateTime.now();
     final candidates = <({File file, DateTime at})>[];
-    final seen = <String>{};
     for (final sibling
         in siblingsOf?.call(entry) ?? const <BiliDownloadEntryInfo>[]) {
       if (sibling.avid != entry.avid || sibling.key == entry.key) continue;
@@ -641,8 +640,6 @@ abstract final class DownloadExtras {
           now.difference(at) > recentComments) {
         continue;
       }
-      // copies of one file: one is enough
-      if (!seen.add(head.sameAs ?? file.path)) continue;
       candidates.add((file: file, at: at));
     }
     candidates.sort((a, b) => b.at.compareTo(a.at));

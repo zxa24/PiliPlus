@@ -71,31 +71,42 @@ class BiliDownloadEntryInfo extends DownloadEntry {
   /// [ugcSeason], or else [inferredSeason]: what the list groups by.
   UgcSeasonRecord? get season => ugcSeason ?? inferredSeason;
 
-  /// LibrePili: [ugcSeason] set in memory ([seasonChanges]) and not yet
-  /// written to `entry.json` by a save that succeeded ([seasonSaved]):
-  /// a sync saves it again (review 2 item 4). Not saved.
-  int seasonChanges = 0;
-  int seasonSaved = 0;
-  bool get seasonUnsaved => seasonChanges != seasonSaved;
+  /// LibrePili: changes this app made to the record in memory
+  /// ([recordChanges]: the 合集, the danmaku count) and how many of them a
+  /// save that succeeded has written ([recordSaved]): a sync saves again
+  /// until they are on disk (review 2 item 4, review 3 item 7). Not saved.
+  int recordChanges = 0;
+  int recordSaved = 0;
+  bool get recordUnsaved => recordChanges != recordSaved;
 
   /// [ugcSeason] set to [record], counted unsaved when it changes.
   void setSeason(UgcSeasonRecord record) {
     if (record == ugcSeason) return;
     ugcSeason = record;
-    seasonChanges++;
+    recordChanges++;
+  }
+
+  /// [danmakuCount] set to [count], counted unsaved when it changes.
+  void setDanmakuCount(int count) {
+    if (count == danmakuCount) return;
+    danmakuCount = count;
+    recordChanges++;
   }
 
   /// LibrePili: `librepili.json` beside the video could not be written; a
   /// sync writes it again (review 2 item 4). Not saved.
   bool infoUnwritten = false;
 
-  /// [other]'s 合集 (the same download, another object: the list read again
-  /// while its extras ran), and whether it is on disk yet (review 2 item
-  /// 13): this one's next save keeps it.
-  void takeSeasonOf(BiliDownloadEntryInfo other) {
+  /// What this app changed on [other] (the same download, another object:
+  /// the list read again meanwhile, review 2 item 13 / review 3 item 4):
+  /// its 合集, its danmaku count, and whether they and `librepili.json`
+  /// are on disk yet. This one's next save keeps them.
+  void takeRecordStateOf(BiliDownloadEntryInfo other) {
+    if (identical(other, this)) return;
     ugcSeason = other.ugcSeason;
-    seasonChanges = other.seasonChanges;
-    seasonSaved = other.seasonSaved;
+    danmakuCount = other.danmakuCount;
+    recordChanges = other.recordChanges;
+    recordSaved = other.recordSaved;
     infoUnwritten = other.infoUnwritten;
   }
 
@@ -423,13 +434,16 @@ class BiliDownloadEntryInfo extends DownloadEntry {
   /// [toJson] over [disk], the record as it is on disk (review 2 item 6):
   /// the keys this model does not know (another client's: PiliPlus, the
   /// official app) are kept, after this model's own; so are the ones it
-  /// does not know inside `page_data`, `source` and `ep`. A record without
+  /// does not know inside `page_data`, `source` and `ep` (the official
+  /// app's objects), not inside this app's own `librepili_ugc_season`. A record without
   /// such keys is written as [toJson] alone writes it.
   Map<String, dynamic> toJsonOver(Map<String, dynamic>? disk) {
     final out = toJson();
     if (disk == null) return out;
-    for (final MapEntry(:key, :value) in out.entries.toList()) {
-      if ((disk[key], value) case (final Map old, final Map now)) {
+    // not `librepili_ugc_season`: this app's own, a field it leaves out
+    // there must not come back (review 3 item 12)
+    for (final key in const ['page_data', 'source', 'ep']) {
+      if ((disk[key], out[key]) case (final Map old, final Map now)) {
         out[key] = {
           ...now,
           for (final MapEntry(key: sub, value: v) in old.entries)
