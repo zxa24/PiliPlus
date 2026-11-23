@@ -92,6 +92,18 @@ class DownloadPageController extends GetxController
   }
 }
 
+/// LibrePili: whether the list shows [page] as a group tile (its title,
+/// opening its own page) rather than its one entry: a group of several,
+/// and a 合集 even with one episode downloaded, which then keeps the
+/// 合集's title (download-sync review 4 item 6).
+bool showsAsGroup(DownloadPageInfo page) {
+  if (page.entries.length != 1) return true;
+  final entry = page.entries.single;
+  return entry is BiliDownloadEntryInfo &&
+      entry.ep == null &&
+      entry.season != null;
+}
+
 /// LibrePili: the multi-select carried from [before] to [after] (the list
 /// rebuilt) by entry (review 2 item 1); returns how many are ticked. A
 /// group of [after] is ticked only when every entry in it was ticked in

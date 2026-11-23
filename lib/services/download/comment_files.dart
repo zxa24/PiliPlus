@@ -130,7 +130,7 @@ abstract final class CommentFiles {
   /// A comments file's content but its title (each part's copy has its
   /// own): two files with the same hash hold the same comments, whichever
   /// layout and title (review 3 item 2). Computed off the UI thread (in
-  /// [merge]; [contentHashOf]).
+  /// [merge]; [inspect]).
   static Digest contentHash(Uint8List bytes) {
     final head = latin1.decode(
       Uint8List.sublistView(bytes, 0, math.min(bytes.length, headBytes)),
@@ -152,15 +152,25 @@ abstract final class CommentFiles {
     return sink.value!;
   }
 
-  /// [contentHash] of [file], off the UI thread; null when it cannot be
-  /// read.
-  static Future<Digest?> contentHashOf(String file) => compute((String f) {
-    try {
-      return contentHash(File(f).readAsBytesSync());
-    } catch (_) {
-      return null;
-    }
-  }, file);
+  /// [file]'s [contentHash], and whether it reads whole as a sync merges it
+  /// ([readForMergeBytes]): off the UI thread. Not there or not to be
+  /// opened: no hash, not readable.
+  static Future<({Digest? hash, bool readable})> inspect(String file) =>
+      compute((String f) {
+        final Uint8List bytes;
+        try {
+          bytes = File(f).readAsBytesSync();
+        } catch (_) {
+          return (hash: null, readable: false);
+        }
+        var readable = true;
+        try {
+          readForMergeBytes(bytes, f);
+        } catch (_) {
+          readable = false;
+        }
+        return (hash: contentHash(bytes), readable: readable);
+      }, file);
 
   /// [file] encoded again without its title (a copy for another part):
   /// off the UI thread; null when it is not a format 2 file.

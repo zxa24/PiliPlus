@@ -21,12 +21,21 @@ abstract final class DownloadSync {
   /// What tells two danmaku apart (design §5.1): the id when there is one,
   /// else its string form (the same as the id when it is a number: a
   /// `.danmaku.xml` keeps the id only as text, review 3 item 9), else what
-  /// it says and when.
+  /// it says and when. An id or string form that is 0 or empty is none
+  /// (review 4 item 4: tools that write dmid 0 for all would make them
+  /// one).
   static String danmakuKey(DanmakuElem e) {
     if (e.id != 0) return 'i${e.id}';
-    if (e.idStr.isNotEmpty) {
-      final id = int.tryParse(e.idStr);
-      return id != null && id != 0 ? 'i$id' : 's${e.idStr}';
+    final text = e.idStr.trim();
+    if (text.isNotEmpty) {
+      switch (int.tryParse(text)) {
+        case 0:
+          break;
+        case final id?:
+          return 'i$id';
+        case null:
+          return 's$text';
+      }
     }
     return 'c${e.progress}|${e.mode}|${e.ctime}|${e.midHash}|${e.content}';
   }
@@ -212,8 +221,8 @@ abstract class SyncNetwork {
   /// [entry]'s video's comments now (as many as the settings say), all of
   /// them or a throw (never a part of the list), their images saved into
   /// [folder]; [check] throws once the sync is to stop, [cancelled] says so
-  /// to the images still waiting.
-  Future<List<Map<String, Object?>>> comments(
+  /// to the images still waiting. Null: the video's comments are closed.
+  Future<List<Map<String, Object?>>?> comments(
     BiliDownloadEntryInfo entry,
     String folder,
     void Function() check,

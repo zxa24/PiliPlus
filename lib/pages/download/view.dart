@@ -193,7 +193,7 @@ class _DownloadPageState extends State<DownloadPage> with GridMixin {
                           gridDelegate: gridDelegate,
                           itemBuilder: (context, index) {
                             final item = _controller.pages[index];
-                            if (item.entries.length == 1) {
+                            if (!showsAsGroup(item)) {
                               final entry = item.entries.first;
                               return DetailItem(
                                 entry: entry,

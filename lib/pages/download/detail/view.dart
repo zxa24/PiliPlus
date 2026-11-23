@@ -245,14 +245,17 @@ class _DownloadDetailPageState extends State<DownloadDetailPage>
       // one group: one platform
       if (allChecked.isNotEmpty)
         _downloadService.platformOf(allChecked.first).onDeleted(allChecked),
-      for (final entry in allChecked)
-        _downloadService.deleteDownload(
-          entry: entry,
-          removeList: true,
-          refresh: false,
-          deleteExported: deleteExported,
-        ),
     ]);
+    // one after another: each looks at the page folder its entry leaves,
+    // the last one removes it (download-sync review 4 item 9)
+    for (final entry in allChecked) {
+      await _downloadService.deleteDownload(
+        entry: entry,
+        removeList: true,
+        refresh: false,
+        deleteExported: deleteExported,
+      );
+    }
     _downloadService.flagNotifier.refresh();
     if (isDeleteAll) {
       SmartDialog.dismiss();

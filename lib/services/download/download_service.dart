@@ -56,6 +56,7 @@ import 'package:PiliPlus/utils/storage.dart';
 import 'package:PiliPlus/utils/storage_pref.dart';
 import 'package:PiliPlus/utils/wbi_sign.dart';
 import 'package:collection/collection.dart' show IterableExtension;
+import 'package:crypto/crypto.dart' show Digest;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart'
@@ -1268,6 +1269,16 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   /// when no run is left.
   final _syncedComments = <int, _SyncedComments>{};
 
+  /// The aid of each key a run has queued since the runs began: whether a
+  /// part of a video is still queued (review 4 item 5).
+  final _syncAidOf = <DownloadKey, int>{};
+
+  /// Tests only: whether a sync holds [avid]'s merged comments in memory
+  /// now (they are let go once no part of it is queued).
+  @visibleForTesting
+  bool syncCommentsHeldForTest(int avid) =>
+      _syncedComments[avid]?.comments != null;
+
   /// A sync writing into a part's folders now, by the part (review 1 item
   /// 8: a delete of that part waits for it).
   final _syncPartWrites = <DownloadKey, Future<void>>{};
@@ -2151,7 +2162,6 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   static String exportFolderName(String name) =>
       _internalPageName.hasMatch(name) ? '$name (视频)' : name;
 
-
   /// Whether [dir] is an export of this app (not just a folder with files
   /// that happens to be named like an avid / season, which may be the
   /// user's own): it holds `<its name>.<ext>`, the video, or the download
@@ -2166,13 +2176,21 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     });
   }
 
-  /// Files the OS / file managers drop into folders on their own.
+  /// Files the OS / file managers drop into folders on their own, by name
+  /// (download-sync review 4 item 2: any other file, hidden or not, is
+  /// someone's and keeps its folder).
   static bool _isOsClutter(String name) {
     final lower = name.toLowerCase();
-    return name.startsWith('.') || // .DS_Store, ._*, .nomedia ...
-        lower == 'desktop.ini' ||
-        lower == 'thumbs.db' ||
-        lower == 'ehthumbs.db';
+    return const {
+          '.ds_store',
+          'desktop.ini',
+          'thumbs.db',
+          'ehthumbs.db',
+          '.localized',
+          '.directory',
+        }.contains(lower) ||
+        // macOS's AppleDouble files beside copied ones
+        name.startsWith('._');
   }
 
   Future<String> _exportFilePath(DownloadEntry entry) async {
@@ -2350,7 +2368,8 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   }
 
   /// [entry]'s own folder deleted, then its page folder when nothing but
-  /// what the OS drops into folders is left there (review 3 item 1: never
+  /// what the OS drops into folders ([_isOsClutter]) and empty folders is
+  /// left there (review 3 item 1, review 4 items 2 and 10: never
   /// a sibling the list does not hold — a record it could not read,
   /// another platform's). Never outside the configured download root (it
   /// can change while the entry is listed); a page folder that is also an
@@ -2368,8 +2387,13 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
     }
     try {
       final left = pageDir.listSync();
+      // an empty folder is nobody's (a record that was never written):
+      // it keeps nothing alive; one with anything in it does (review 4
+      // item 10)
       if (left.every(
-        (e) => e is File && _isOsClutter(path.basename(e.path)),
+        (e) =>
+            (e is File && _isOsClutter(path.basename(e.path))) ||
+            (e is Directory && e.listSync().isEmpty),
       )) {
         await pageDir.tryDel(recursive: true);
       }

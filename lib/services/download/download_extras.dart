@@ -398,13 +398,20 @@ abstract final class DownloadExtras {
         case final from?) {
       return 'copied from $from';
     }
-    final (:items, :images, :partial) = await fetchComments(
-      entry,
-      folder,
-      check: check,
-      cancelled: cancelled,
-      progress: progress,
-    );
+    final ({List<Map<String, Object?>> items, int images, bool partial}) got;
+    try {
+      got = await fetchComments(
+        entry,
+        folder,
+        check: check,
+        cancelled: cancelled,
+        progress: progress,
+      );
+    } on CommentsClosed {
+      // nothing to save, and nothing failed
+      return 'comments closed';
+    }
+    final (:items, :images, :partial) = got;
     check();
     // encoded off the UI thread (review 2 item 7)
     final encoded = await CommentFiles.encode(
@@ -442,6 +449,12 @@ abstract final class DownloadExtras {
     'count': items.length,
     'comments': items,
   };
+
+  /// bilibili's answers for a video whose comments are closed: the set the
+  /// reply panel treats so (pages/common/reply_controller.dart,
+  /// pages/dynamics_detail/view.dart). On the first page, [fetchComments]
+  /// throws [CommentsClosed] for them (download-sync review 4 item 7).
+  static const commentsClosedCodes = {12061, 12002};
 
   /// Tests only: in place of [ReplyGrpc.mainList] / [ReplyGrpc.detailList].
   @visibleForTesting
@@ -497,6 +510,12 @@ abstract final class DownloadExtras {
                 cursorNext: cursorNext,
               ));
       if (res is! Success<MainListReply>) {
+        // closed by the uploader: none, not a failure (review 4 item 7)
+        if (pages == 0 &&
+            res is Error &&
+            commentsClosedCodes.contains(res.code)) {
+          throw const CommentsClosed();
+        }
         if (strict) {
           SyncWall.check(res);
           throw StateError('comment page ${pages + 1}: $res');
@@ -937,6 +956,33 @@ abstract final class DownloadExtras {
     return out;
   }
 
+  /// Every opening `<d` tag of a danmaku XML.
+  static final _xmlDanmakuOpen = RegExp(r'<d[\s>/]');
+
+  /// [xmlToDanmaku], all or nothing (download-sync review 4 item 3: a
+  /// sync keeps what it reads as the old set and writes it back): null
+  /// unless the file is whole (its root closed) and every `<d>` in it
+  /// reads, its time a number and its mode, size and colour too.
+  static List<DanmakuElem>? xmlToDanmakuStrict(String xml) {
+    if (!xml.contains('<i') || !xml.trimRight().endsWith('</i>')) return null;
+    final matches = _xmlDanmaku.allMatches(xml).toList();
+    if (_xmlDanmakuOpen.allMatches(xml).length != matches.length) return null;
+    final out = <DanmakuElem>[];
+    for (final m in matches) {
+      final p = (m.group(1) ?? m.group(2)!).split(',');
+      if (p.length < 4 ||
+          double.tryParse(p[0]) == null ||
+          [p[1], p[2], p[3]].any((v) => int.tryParse(v) == null) ||
+          (p.length > 4 && int.tryParse(p[4]) == null) ||
+          (p.length > 5 && int.tryParse(p[5]) == null) ||
+          (p.length > 8 && int.tryParse(p[8]) == null)) {
+        return null;
+      }
+    }
+    out.addAll(xmlToDanmaku(xml));
+    return out.length == matches.length ? out : null;
+  }
+
   static final _xmlEntity = RegExp(r'&(#[0-9]+|#[xX][0-9a-fA-F]+|[a-z]+);');
 
   /// Named and numeric (`&#39;`, `&#x27;`) entities, in one pass so an
@@ -1103,6 +1149,15 @@ abstract final class DownloadExtras {
       .replaceAll(RegExp(r'[\x00-\x08\x0B\x0C\x0E-\x1F]'), '');
 
   static String _safe(String s) => s.replaceAll(RegExp(r'[\\/:*?"<>|\s]'), '_');
+}
+
+/// The video's comments are closed ([DownloadExtras.commentsClosedCodes]):
+/// there are none to save, and nothing failed.
+class CommentsClosed implements Exception {
+  const CommentsClosed();
+
+  @override
+  String toString() => 'comments closed';
 }
 
 /// A comment image a copy of comments needs is not there to copy.

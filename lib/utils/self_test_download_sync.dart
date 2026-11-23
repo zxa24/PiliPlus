@@ -38,7 +38,7 @@ final class _CountingSyncNetwork implements SyncNetwork {
   }
 
   @override
-  Future<List<Map<String, Object?>>> comments(
+  Future<List<Map<String, Object?>>?> comments(
     BiliDownloadEntryInfo entry,
     String folder,
     void Function() check,
