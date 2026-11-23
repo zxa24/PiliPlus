@@ -308,7 +308,10 @@ class _DownloadPanelState extends State<DownloadPanel> {
             null,
             episode,
             _quality,
-            ugcSeason: seasonRecordOf(widget.videoDetail?.ugcSeason, episode.aid),
+            ugcSeason: seasonRecordOf(
+              widget.videoDetail?.ugcSeason,
+              episode.aid,
+            ),
           );
           break;
         case pgc.EpisodeItem episode:

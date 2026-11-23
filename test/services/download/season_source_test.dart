@@ -17,7 +17,11 @@ void main() {
     final second = SectionItem(
       id: 2,
       title: '二',
-      episodes: [EpisodeItem(aid: 20), EpisodeItem(aid: 21), EpisodeItem(aid: 22)],
+      episodes: [
+        EpisodeItem(aid: 20),
+        EpisodeItem(aid: 21),
+        EpisodeItem(aid: 22),
+      ],
     );
     if (reversed) {
       // as the 倒序 button does (pages/video/view.dart)

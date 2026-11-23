@@ -147,7 +147,9 @@ void main() {
 
     test('the offline panel reads a merged file', () {
       final merged = DownloadSync.mergeComments(
-        [_c(2, replies: [_c(21)])],
+        [
+          _c(2, replies: [_c(21)]),
+        ],
         [
           [_c(1)],
         ],

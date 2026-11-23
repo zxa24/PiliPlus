@@ -330,7 +330,10 @@ final class _BiliPlatform implements DownloadPlatform {
   /// service reports how it went.
   @override
   List<DownloadMenuItem> menu(DownloadEntry entry) => [
-    (label: DownloadService.syncLabel, onTap: () => _service.syncEntries([entry])),
+    (
+      label: DownloadService.syncLabel,
+      onTap: () => _service.syncEntries([entry]),
+    ),
   ];
 
   /// The same for the group's entries, in its order, one after another.

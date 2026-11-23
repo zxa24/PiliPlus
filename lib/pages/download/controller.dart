@@ -51,14 +51,20 @@ class DownloadPageController extends GetxController
     );
     if (enableMultiSelect.value) {
       // the items are rebuilt here: carry the selection over by pageId, so
-      // the count keeps matching the ticks
+      // the count keeps matching the ticks — or by an entry in it: a sync
+      // can move a group's entries to another id (review 1 item 9)
       final checked = {
         for (final page in pages)
           if (page.checked) page.pageId,
       };
+      final checkedKeys = {
+        for (final page in pages)
+          if (page.checked) ...page.entries.map((e) => e.key),
+      };
       int count = 0;
       for (final page in list) {
-        if (checked.contains(page.pageId)) {
+        if (checked.contains(page.pageId) ||
+            page.entries.any((e) => checkedKeys.contains(e.key))) {
           page.checked = true;
           count++;
         }
@@ -131,7 +137,11 @@ List<DownloadPageInfo> buildDownloadPages(
   for (final entry in entries) {
     if (entry case final BiliDownloadEntryInfo e
         when e.ep == null && e.ugcSeason == null) {
-      e.ugcSeason = seasonOf[e.avid];
+      if (seasonOf[e.avid] case final season?) {
+        e
+          ..ugcSeason = season
+          ..ugcSeasonInferred = true;
+      }
     }
     final pageId = entry.groupId;
     final page = byId[pageId];

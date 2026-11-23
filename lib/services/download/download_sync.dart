@@ -164,15 +164,23 @@ class SyncWall implements Exception {
 
 /// What a sync asks bilibili for (design §6); a test puts in its own.
 abstract class SyncNetwork {
-  /// [entry]'s danmaku now, all of its segments.
-  Future<DmSegMobileReply> danmaku(BiliDownloadEntryInfo entry);
+  /// [entry]'s danmaku now, all of its segments, one at a time:
+  /// [beforeRequest] awaited before each (the pause; it throws once the sync
+  /// is to stop).
+  Future<DmSegMobileReply> danmaku(
+    BiliDownloadEntryInfo entry,
+    Future<void> Function() beforeRequest,
+  );
 
-  /// [entry]'s video's comments now (as many as the settings say), their
-  /// images saved into [folder]; [check] throws once the sync is to stop.
+  /// [entry]'s video's comments now (as many as the settings say), all of
+  /// them or a throw (never a part of the list), their images saved into
+  /// [folder]; [check] throws once the sync is to stop, [cancelled] says so
+  /// to the images still waiting.
   Future<List<Map<String, Object?>>> comments(
     BiliDownloadEntryInfo entry,
     String folder,
     void Function() check,
+    bool Function() cancelled,
   );
 
   /// The video's own answer (`view`, with its `ugc_season`); null when it

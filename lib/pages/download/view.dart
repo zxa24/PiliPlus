@@ -59,7 +59,7 @@ class _DownloadPageState extends State<DownloadPage> with GridMixin {
           appBar: MultiSelectAppBarWidget(
             ctr: _controller,
             actions: [
-SyncAction(
+              SyncAction(
                 ctr: _controller,
                 checked: () => _controller.allChecked.expand((e) => e.entries),
                 child: Tooltip(

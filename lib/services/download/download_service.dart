@@ -1177,23 +1177,42 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
 
   /// All of [entry]'s danmaku segments: the first alone, then the rest a
   /// few at a time; [reported] is told each round. A segment that fails
-  /// throws ([stopAtWall], a sync's: a wall as [SyncWall]).
+  /// throws ([stopAtWall], a sync's: a wall as [SyncWall]). [beforeRequest]
+  /// (a sync's, review 1 item 5): the segments one at a time instead, it
+  /// awaited before each request (the sync's pause, and its cancel check).
   Future<DmSegMobileReply> _fetchDanmaku(
     BiliDownloadEntryInfo entry, {
     void Function(int round, int rounds)? reported,
     bool stopAtWall = false,
+    Future<void> Function()? beforeRequest,
   }) async {
     final cid = entry.cid;
     // unknown duration: at least the first segment
     final seg = math.max((entry.totalTimeMilli / DmUtils.segLength).ceil(), 1);
-    final rounds = 1 + ((seg - 1) / _maxDanmakuConcurrency).ceil();
-    var round = 0;
-    reported?.call(round, rounds);
     DmSegMobileReply data(LoadingState<DmSegMobileReply> res) {
       if (stopAtWall) SyncWall.check(res);
       return res.data;
     }
 
+    if (beforeRequest != null) {
+      DmSegMobileReply? danmaku;
+      for (var index = 1; index <= seg; index++) {
+        await beforeRequest();
+        final reply = data(
+          await DmGrpc.dmSegMobile(cid: cid, segmentIndex: index),
+        );
+        if (danmaku == null) {
+          danmaku = reply;
+        } else {
+          danmaku.elems.addAll(reply.elems);
+        }
+        reported?.call(index, seg);
+      }
+      return danmaku!;
+    }
+    final rounds = 1 + ((seg - 1) / _maxDanmakuConcurrency).ceil();
+    var round = 0;
+    reported?.call(round, rounds);
     final danmaku = data(await DmGrpc.dmSegMobile(cid: cid, segmentIndex: 1));
     round++;
     reported?.call(round, rounds);
@@ -1227,6 +1246,22 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   /// The video a sync is doing now, and its job.
   DownloadKey? _syncCurrentKey;
   Future<void>? _syncCurrentJob;
+
+  /// Sync runs queued or running (review 1 item 10: a delete is honoured
+  /// from the queueing to the end, pauses included).
+  int _syncRuns = 0;
+
+  /// A run met a risk-control wall: the runs queued behind it are dropped
+  /// (review 1 item 10); reset once none is left.
+  bool _syncWalled = false;
+
+  /// A sync writing into a part's folders now, by the part (review 1 item
+  /// 8: a delete of that part waits for it).
+  final _syncPartWrites = <DownloadKey, Future<void>>{};
+
+  /// Tests only: awaited before a sync writes into a part's folders.
+  @visibleForTesting
+  static Future<void> Function(DownloadEntry part)? syncPartWriteGateForTest;
 
   /// 「同步弹幕和评论」 of [entries] (design §6): bilibili's complete ones
   /// listed, one after another after what the extras' chain holds; the
@@ -1866,9 +1901,11 @@ class DownloadService extends GetxService with WidgetsBindingObserver {
   Future<void> _cancelExtras(DownloadKey key) async {
     // a sync: not done for it any more, and the one of it running is
     // awaited (as an extras job is, below)
-    if (!syncState.value.idle) {
+    if (_syncRuns > 0) {
       _syncCancelled.add(key);
       if (syncState.value.queued.remove(key)) syncState.refresh();
+      // a sync of another part writing into this one's folders
+      await _syncPartWrites[key];
       if (_syncCurrentKey == key) await _syncCurrentJob;
     }
     _commentTimers.remove(key)?.cancel();

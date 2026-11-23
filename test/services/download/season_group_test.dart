@@ -49,9 +49,8 @@ void main() {
     test('one group per 合集, its title, its order; others as before', () {
       final p1 = entry(fixtureP1, season: _season);
       final p2 = entry(fixtureP2, season: _season);
-      final other =
-          entry(fixtureP1, season: _season.copyWithOrder(2))
-            ..pageDirPath = '/elsewhere/170002';
+      final other = entry(fixtureP1, season: _season.copyWithOrder(2))
+        ..pageDirPath = '/elsewhere/170002';
       final bangumi = entry(fixtureS);
       final pages = buildDownloadPages([
         p2,

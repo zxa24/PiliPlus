@@ -35,7 +35,9 @@ class BiliDownloadEntryInfo extends DownloadEntry {
   final int guessedTotalBytes;
   @override
   int totalTimeMilli;
-  final int danmakuCount;
+
+  /// LibrePili: a sync sets it to the danmaku saved (review 1, item 12).
+  int danmakuCount;
   @override
   final int timeUpdateStamp;
   final int timeCreateStamp;
@@ -58,6 +60,12 @@ class BiliDownloadEntryInfo extends DownloadEntry {
   /// fills it in). Under a key of its own: `season_id` is the bangumi
   /// season's, to this app and to the other clients that read the record.
   UgcSeasonRecord? ugcSeason;
+
+  /// LibrePili: [ugcSeason] was taken from another part of the video when
+  /// the list was built, not read from this record (pages/download
+  /// controller's `buildDownloadPages`): a sync saves it (review 1, item
+  /// 7). Not saved.
+  bool ugcSeasonInferred = false;
 
   /// Absolute path of the merged single-file video (audio + video), set once
   /// the downloaded DASH streams have been remuxed. Null for legacy entries

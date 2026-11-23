@@ -47,6 +47,10 @@ class _Net implements SyncNetwork {
 
   List<Map<String, Object?>> fresh = [_c(2, like: 2), _c(1, like: 10)];
   Object? commentsError;
+  Completer<void>? commentsGate;
+
+  /// The images' cancel check of the last comments call.
+  bool Function()? lastCancelled;
 
   Map<String, dynamic>? viewAnswer = {
     'ugc_season': {
@@ -65,7 +69,11 @@ class _Net implements SyncNetwork {
   };
 
   @override
-  Future<DmSegMobileReply> danmaku(BiliDownloadEntryInfo entry) async {
+  Future<DmSegMobileReply> danmaku(
+    BiliDownloadEntryInfo entry,
+    Future<void> Function() beforeRequest,
+  ) async {
+    await beforeRequest();
     final begin = DateTime.now();
     calls.add('danmaku ${entry.cid}');
     if (entry.cid == wallAtCid) throw const SyncWall('-352');
@@ -81,8 +89,11 @@ class _Net implements SyncNetwork {
     BiliDownloadEntryInfo entry,
     String folder,
     void Function() check,
+    bool Function() cancelled,
   ) async {
     calls.add('comments ${entry.avid}');
+    lastCancelled = cancelled;
+    if (commentsGate case final gate?) await gate.future;
     if (commentsError case final e?) throw e;
     return fresh;
   }
@@ -200,13 +211,11 @@ void main() {
     // one file for both parts: fetched first, the rest after
     expect(rpids(p1Name), [2, 1, 3]);
     expect(rpids(p2Name), [2, 1, 3]);
-    final json =
-        jsonDecode(
-              File(
-                path.join(exportOf(p2Name), '$p2Name.comments.json'),
-              ).readAsStringSync(),
-            )
-            as Map;
+    final json = jsonDecode(
+      File(
+        path.join(exportOf(p2Name), '$p2Name.comments.json'),
+      ).readAsStringSync(),
+    ) as Map;
     expect(json['title'], p2.showTitle);
     expect(json['firstFetchedAt'], startsWith('2026-01-01'));
     // the 合集, on both, saved

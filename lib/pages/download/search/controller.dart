@@ -27,6 +27,8 @@ class DownloadSearchController
             (e) =>
                 e.title.toLowerCase().contains(text) ||
                 e.showTitle.toLowerCase().contains(text) ||
+                // a 合集's name (review 1, item 11)
+                e.groupTitle.toLowerCase().contains(text) ||
                 (e.ownerName?.toLowerCase().contains(text) ?? false),
           )
           .toList(),

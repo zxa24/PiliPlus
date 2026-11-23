@@ -26,9 +26,15 @@ final class _CountingSyncNetwork implements SyncNetwork {
   void _count(String kind) => calls[kind] = (calls[kind] ?? 0) + 1;
 
   @override
-  Future<DmSegMobileReply> danmaku(BiliDownloadEntryInfo entry) {
+  Future<DmSegMobileReply> danmaku(
+    BiliDownloadEntryInfo entry,
+    Future<void> Function() beforeRequest,
+  ) {
     _count('danmaku');
-    return _real.danmaku(entry);
+    return _real.danmaku(entry, () {
+      _count('danmakuSegments');
+      return beforeRequest();
+    });
   }
 
   @override
@@ -36,9 +42,10 @@ final class _CountingSyncNetwork implements SyncNetwork {
     BiliDownloadEntryInfo entry,
     String folder,
     void Function() check,
+    bool Function() cancelled,
   ) {
     _count('comments');
-    return _real.comments(entry, folder, check);
+    return _real.comments(entry, folder, check, cancelled);
   }
 
   @override
@@ -202,7 +209,9 @@ abstract final class _DlSync {
     final sameEverywhere =
         after.isNotEmpty &&
         after.first.isNotEmpty &&
-        after.every((r) => const ListEquality<Object?>().equals(r, after.first));
+        after.every(
+          (r) => const ListEquality<Object?>().equals(r, after.first),
+        );
     final danmakuFiles = parts
         .where(
           (p) => File(
@@ -333,9 +342,10 @@ abstract final class _DlSync {
                 .toList()
           : null;
       final expected = [
-        for (final e in [multi, single]..sort(
-          (a, b) => episodes.indexOf(a).compareTo(episodes.indexOf(b)),
-        ))
+        for (final e
+            in [multi, single]..sort(
+              (a, b) => episodes.indexOf(a).compareTo(episodes.indexOf(b)),
+            ))
           for (final p in e == multi ? multi.pages! : [single.pages!.first])
             '${e.aid}/P${p.page}',
       ];
@@ -369,11 +379,10 @@ abstract final class _DlSync {
     final onDisk = [
       for (final e in entries)
         (jsonDecode(
-                  File(
-                    path.join(e.entryDirPath, 'entry.json'),
-                  ).readAsStringSync(),
-                )
-                as Map)[UgcSeasonRecord.jsonKey] !=
+              File(
+                path.join(e.entryDirPath, 'entry.json'),
+              ).readAsStringSync(),
+            ) as Map)[UgcSeasonRecord.jsonKey] !=
             null,
     ];
     final result = {

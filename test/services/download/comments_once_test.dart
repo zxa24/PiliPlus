@@ -39,7 +39,8 @@ void main() {
 
   void saveP1({DateTime? at, String format = 'librepili-comments-2'}) {
     Directory(path.join(folder1, 'comments_images')).createSync();
-    File(path.join(folder1, 'comments_images', 'a.webp')).writeAsStringSync('A');
+    File(path.join(folder1, 'comments_images', 'a.webp'))
+        .writeAsStringSync('A');
     File(path.join(folder1, 'comments_images', 'b.jpg')).writeAsStringSync('B');
     File(path.join(folder1, 'P1.comments.json')).writeAsStringSync(
       jsonEncode({
@@ -54,7 +55,11 @@ void main() {
             'pb': '',
             'avatarFile': 'comments_images/a.webp',
             'replies': [
-              {'rpid': 2, 'pb': '', 'pictures': ['comments_images/b.jpg']},
+              {
+                'rpid': 2,
+                'pb': '',
+                'pictures': ['comments_images/b.jpg'],
+              },
             ],
           },
         ],
@@ -66,9 +71,9 @@ void main() {
     saveP1();
     final from = await DownloadExtras.copyRecentComments(p2, folder2, 'P2');
     expect(from, path.join(folder1, 'P1.comments.json'));
-    final json =
-        jsonDecode(File(path.join(folder2, 'P2.comments.json')).readAsStringSync())
-            as Map;
+    final json = jsonDecode(
+      File(path.join(folder2, 'P2.comments.json')).readAsStringSync(),
+    ) as Map;
     expect(json['title'], p2.showTitle);
     expect((json['comments'] as List).single['rpid'], 1);
     expect(
@@ -94,9 +99,8 @@ void main() {
     saveP1(format: 'librepili-comments-1');
     expect(await DownloadExtras.copyRecentComments(p2, folder2, 'P2'), isNull);
     saveP1();
-    final stranger =
-        fixtureEntry(listFixtures, fixtureS)
-          ..mergedPath = path.join(dir.path, 'S', 'S.mp4');
+    final stranger = fixtureEntry(listFixtures, fixtureS)
+      ..mergedPath = path.join(dir.path, 'S', 'S.mp4');
     expect(
       await DownloadExtras.copyRecentComments(stranger, folder2, 'S'),
       isNull,
@@ -109,7 +113,8 @@ void main() {
   test('a file already there is kept', () async {
     saveP1();
     Directory(path.join(folder2, 'comments_images')).createSync();
-    File(path.join(folder2, 'comments_images', 'a.webp')).writeAsStringSync('mine');
+    File(path.join(folder2, 'comments_images', 'a.webp'))
+        .writeAsStringSync('mine');
     await DownloadExtras.copyRecentComments(p2, folder2, 'P2');
     expect(
       File(path.join(folder2, 'comments_images', 'a.webp')).readAsStringSync(),

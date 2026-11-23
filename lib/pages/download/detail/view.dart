@@ -69,13 +69,43 @@ class _DownloadDetailPageState extends State<DownloadDetailPage>
     super.dispose();
   }
 
+  /// The group shown: [DownloadDetailPage.pageId] at first, then the one
+  /// its entries are in — a sync can move them to another (an old video's
+  /// parts into their 合集, review 1 item 9).
+  late String _pageId = widget.pageId;
+
+  /// The keys of the entries shown, to find them again.
+  final _keys = <DownloadKey>{};
+
   void _loadList() {
-    final list =
-        _controller.pages
-            .firstWhereOrNull((e) => e.pageId == widget.pageId)
-            ?.entries
-          ?..sort((a, b) => a.sortKey.compareTo(b.sortKey));
-    if (list != null) {
+    final pages = _controller.pages;
+    final page =
+        pages.firstWhereOrNull((e) => e.pageId == _pageId) ??
+        pages.firstWhereOrNull(
+          (e) => e.entries.any((entry) => _keys.contains(entry.key)),
+        );
+    final list = page?.entries?..sort((a, b) => a.sortKey.compareTo(b.sortKey));
+    if (page != null && list != null) {
+      _pageId = page.pageId;
+      // the selection is carried over by key: the items are new objects
+      if (enableMultiSelect.value) {
+        final checked = {
+          for (final e in _downloadItems)
+            if (e.checked) e.key,
+        };
+        var count = 0;
+        for (final e in list) {
+          if (checked.contains(e.key)) {
+            e.checked = true;
+            count++;
+          }
+        }
+        rxCount.value = count;
+        if (count == 0) enableMultiSelect.value = false;
+      }
+      _keys
+        ..clear()
+        ..addAll(list.map((e) => e.key));
       _downloadItems.value = list;
     } else {
       _downloadItems.clear();
@@ -98,7 +128,7 @@ class _DownloadDetailPageState extends State<DownloadDetailPage>
           appBar: MultiSelectAppBarWidget(
             ctr: this,
             actions: [
-SyncAction(
+              SyncAction(
                 ctr: this,
                 checked: () => allChecked,
                 child: Tooltip(
@@ -108,9 +138,10 @@ SyncAction(
                       visualDensity: VisualDensity.compact,
                     ),
                     onPressed: () {
-                      final entries = allChecked.toList()..sort(
-                        (a, b) => a.sortKey.compareTo(b.sortKey),
-                      );
+                      final entries = allChecked.toList()
+                        ..sort(
+                          (a, b) => a.sortKey.compareTo(b.sortKey),
+                        );
                       handleSelect();
                       _downloadService.syncEntries(entries);
                     },
@@ -157,8 +188,11 @@ SyncAction(
                           onDelete: (deleteExported) async {
                             if (_downloadItems.length == 1) {
                               await _closeSub();
-                              await _downloadService.deletePage(
-                                pageDirPath: entry.pageDirPath,
+                              // only what is shown: its page folder may hold
+                              // a part listed in another group (review 1
+                              // item 2)
+                              await _downloadService.deleteGroup(
+                                [entry],
                                 deleteExported: deleteExported,
                               );
                               if (mounted) {
