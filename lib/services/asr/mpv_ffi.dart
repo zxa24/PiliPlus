@@ -119,13 +119,34 @@ class Mpv {
   final void Function(Pointer<Void>) _free;
   final int Function(Pointer<Void>, Pointer<Utf8>) _requestLog;
 
-  static String get libraryName => Platform.isWindows
-      ? 'libmpv-2.dll'
-      : (Platform.isMacOS || Platform.isIOS ? 'libmpv.dylib' : 'libmpv.so');
+  /// The names tried, in order. On Linux the runtime name comes first:
+  /// `libmpv.so` is the development symlink (libmpv-dev), absent where only
+  /// the runtime package is installed (the deb/rpm's libmpv2, the AppImage's
+  /// usr/lib), so opening it alone failed every transcription there. The
+  /// player's own lookup (media_kit's NativeLibrary) cannot be asked: this
+  /// runs in a spawned isolate, where its resolved name is not set.
+  static List<String> get libraryNames => Platform.isWindows
+      ? const ['libmpv-2.dll']
+      : Platform.isMacOS || Platform.isIOS
+      ? const ['libmpv.dylib']
+      : Platform.isLinux
+      ? const ['libmpv.so.2', 'libmpv.so', 'libmpv.so.1']
+      : const ['libmpv.so'];
 
   /// Binds to the already-loaded libmpv: the player has it open, so this
-  /// resolves to the same image rather than a second copy.
-  static Mpv open() => Mpv(DynamicLibrary.open(libraryName));
+  /// resolves to the same image rather than a second copy (glibc matches a
+  /// loaded library by its soname, whichever of the names loaded it).
+  static Mpv open() {
+    final names = libraryNames;
+    for (final name in names.take(names.length - 1)) {
+      try {
+        return Mpv(DynamicLibrary.open(name));
+      } on ArgumentError {
+        // not under this name; the next one
+      }
+    }
+    return Mpv(DynamicLibrary.open(names.last));
+  }
 
   Pointer<Void> create() => _create();
 
