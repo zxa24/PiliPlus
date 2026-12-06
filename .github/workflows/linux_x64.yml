@@ -20,6 +20,18 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write # publishing the release only
+    env:
+      # what the AppImage expects of the host: a Debian 13 desktop that can
+      # run a GTK 3 app, plus the libraries the AppImage community
+      # excludelist leaves to the system (GL, sound servers, drivers'
+      # loaders, libgpg-error, ...). Libraries libmpv needs that are not in
+      # it go into the AppImage; the check step runs on the same set.
+      HOST_BASELINE: >-
+        libgtk-3-0t64 libayatana-appindicator3-1 libgl1 libegl1 libgbm1
+        libasound2t64 libjack-jackd2-0 libpipewire-0.3-0t64
+        libva2 libva-drm2 libva-x11-2 libvdpau1 libvulkan1
+        libx11-xcb1 libxcb-dri3-0 libxcb-dri2-0 libusb-1.0-0 libgmp10
+        libfribidi0 libgpg-error0
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -234,8 +246,12 @@ jobs:
           #  - the AppImage community excludelist (pkg2appimage/excludelist:
           #    glibc, GL/DRM, X11/Wayland, fonts, ALSA, JACK, PipeWire, ...);
           #  - the libva/vdpau/vulkan loaders, which load the host's drivers;
-          #  - everything the app already needs from the host (GTK and all
-          #    it needs): a copy of those would shadow the host's own.
+          #  - every library of HOST_BASELINE (a clean Debian 13 with GTK 3
+          #    and the above), by soname: a copy of those would shadow the
+          #    host's own. Sonames differ between distributions (Ubuntu's
+          #    libjpeg.so.8, Debian's libjpeg.so.62), so the set is read
+          #    from Debian itself, not from this machine's GTK.
+          #  - what the app's own files need directly (GTK, GLib, ...).
           BUNDLE_LIB="$APPDIR/usr/bin/lib"
           LIBDIR="$APPDIR/usr/lib"
           excluded() {
@@ -256,15 +272,19 @@ jobs:
           # pipe, and pipefail would end the step)
           syslib() { ldconfig -p | awk -v d="$1" '$1==d && /x86-64/ && !f {print $NF; f=1}'; }
           declare -A host seen
+          docker run --rm -e HOST_BASELINE debian:trixie bash -euo pipefail -c '
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $HOST_BASELINE >/dev/null
+            ldconfig -p' | awk '$2 ~ /^\(/ && /x86-64/ {print $1}' > host-sonames.txt
+          printf "基准系统里的库：%s 个\n" "$(wc -l < host-sonames.txt)"
+          [ "$(wc -l < host-sonames.txt)" -gt 200 ] || { echo "::error::the baseline list looks wrong"; exit 1; }
+          while read -r name; do host[$name]=1; done < host-sonames.txt
+          rm host-sonames.txt
           for f in "$APPDIR/usr/bin/librepili" "$BUNDLE_LIB"/*.so; do
             for dep in $(needed "$f"); do
               [ "$dep" = libmpv.so.2 ] && continue
               [ -e "$BUNDLE_LIB/$dep" ] && continue
               host[$dep]=1
-              p="$(syslib "$dep")"
-              # libjvm.so (libdartjni, Android only) is not here either
-              [ -n "$p" ] || continue
-              while read -r name; do host[$name]=1; done < <(ldd "$p" | awk '$2=="=>" {print $1}')
             done
           done
           queue=()
@@ -324,13 +344,9 @@ jobs:
       - name: Check AppImage libraries on a clean system
         run: |
           ./LibrePili_linux_${{ env.version }}_amd64.AppImage --appimage-extract >/dev/null
-          docker run --rm -v "$PWD/squashfs-root:/app:ro" debian:trixie bash -euo pipefail -c '
+          docker run --rm -e HOST_BASELINE -v "$PWD/squashfs-root:/app:ro" debian:trixie bash -euo pipefail -c '
             apt-get update -qq
-            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-              libgtk-3-0t64 libayatana-appindicator3-1 libgl1 libegl1 libgbm1 \
-              libasound2t64 libjack-jackd2-0 libpipewire-0.3-0t64 \
-              libva2 libva-drm2 libva-x11-2 libvdpau1 libvulkan1 \
-              libx11-xcb1 libxcb-dri3-0 libxcb-dri2-0 libusb-1.0-0 libgmp10 libfribidi0 >/dev/null
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends $HOST_BASELINE >/dev/null
             if ls /usr/lib/x86_64-linux-gnu/libmpv.so* >/dev/null 2>&1; then echo "libmpv is installed here"; exit 1; fi
             bad=0
             for f in /app/usr/lib/* /app/usr/bin/lib/libmedia_kit_video_plugin.so; do
