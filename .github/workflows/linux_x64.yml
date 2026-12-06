@@ -13,7 +13,11 @@ on:
 jobs:
   build-linux-app:
     name: Release Linux x64
-    runs-on: ubuntu-latest
+    # pinned, not ubuntu-latest (26.04 since 2026-10): the AppImage carries
+    # libmpv and its libraries from this machine, and the binaries need this
+    # machine's glibc, so the build base is the oldest system the packages
+    # support (Debian 13 has a newer glibc than 24.04, older than 26.04)
+    runs-on: ubuntu-24.04
     permissions:
       contents: write # publishing the release only
     steps:
@@ -130,13 +134,17 @@ jobs:
           # is Dart's AOT snapshot)
           %global debug_package %{nil}
           %global __os_install_post %{nil}
+          # libdartjni.so links libjvm.so, used on Android only and never
+          # loaded on Linux: not a dependency of the package
+          %global __requires_exclude ^libjvm[.]so
           Name:           librepili
           Version:        ${{ env.version }}
           Release:        1%{?dist}
           Summary:        LibrePili Linux Version
           License:        GPL-3.0
           Source0:        librepili-${{ env.version }}.tar.gz
-          Requires:       desktop-file-utils, hicolor-icon-theme
+          # the player needs libmpv (by soname: Fedora mpv-libs, openSUSE libmpv2)
+          Requires:       desktop-file-utils, hicolor-icon-theme, libmpv.so.2()(64bit)
 
           %description
           使用 Flutter 开发的 BiliBili 第三方客户端
@@ -189,6 +197,12 @@ jobs:
           printf "移动生成的 RPM...\n"
           find "$RPM_BUILD_ROOT/RPMS" -name "*.rpm" -exec mv {} "LibrePili_linux_${{ env.version }}_amd64.rpm" \;
 
+          printf "RPM 的依赖：\n"
+          REQ="$(rpm -qpR "LibrePili_linux_${{ env.version }}_amd64.rpm")"
+          printf '%s\n' "$REQ"
+          grep -q '^libmpv[.]so[.]2' <<<"$REQ" || { echo "::error::the rpm does not require libmpv.so.2"; exit 1; }
+          if grep -q 'libjvm' <<<"$REQ"; then echo "::error::the rpm requires libjvm"; exit 1; fi
+
           printf "完成: LibrePili_linux_%s_amd64.rpm\n" "${{ env.version }}"
         shell: bash
 
@@ -211,6 +225,73 @@ jobs:
           printf "复制应用文件...\n"
           cp -r build/linux/x64/release/bundle/* "$APPDIR/usr/bin/"
 
+          printf "把 libmpv 及其依赖放进 usr/lib...\n"
+          # AppRun puts usr/lib on LD_LIBRARY_PATH, but nothing was ever put
+          # there, so the AppImage needed a system libmpv (Debian 13 without
+          # libmpv2: "libmpv.so.2: cannot open shared object file"). libmpv
+          # and what it needs are copied in, walking each library's direct
+          # needs and not descending into what the host provides:
+          #  - the AppImage community excludelist (pkg2appimage/excludelist:
+          #    glibc, GL/DRM, X11/Wayland, fonts, ALSA, JACK, PipeWire, ...);
+          #  - the libva/vdpau/vulkan loaders, which load the host's drivers;
+          #  - everything the app already needs from the host (GTK and all
+          #    it needs): a copy of those would shadow the host's own.
+          BUNDLE_LIB="$APPDIR/usr/bin/lib"
+          LIBDIR="$APPDIR/usr/lib"
+          excluded() {
+            case "$1" in
+              ld-linux*|libanl.so*|libBrokenLocale.so*|libcidn.so*|libc.so*|libdl.so*|libm.so*|libmvec.so*|libnss_*|libpthread.so*|libresolv.so*|librt.so*|libthread_db.so*|libutil.so*) return 0 ;;
+              libstdc++.so*|libgcc_s.so*) return 0 ;;
+              libGL.so*|libEGL.so*|libGLdispatch.so*|libGLX.so*|libOpenGL.so*|libglapi.so*|libdrm.so*|libgbm.so*) return 0 ;;
+              libxcb.so*|libX11.so*|libX11-xcb.so*|libxcb-dri2.so*|libxcb-dri3.so*|libwayland-client.so*) return 0 ;;
+              libasound.so*|libjack.so*|libpipewire-0.3.so*) return 0 ;;
+              libfontconfig.so*|libfreetype.so*|libharfbuzz.so*|libfribidi.so*) return 0 ;;
+              libcom_err.so*|libexpat.so*|libgpg-error.so*|libICE.so*|libSM.so*|libusb-1.0.so*|libuuid.so*|libz.so*|libgmp.so*) return 0 ;;
+              libva.so*|libva-drm.so*|libva-x11.so*|libvdpau.so*|libvulkan.so*) return 0 ;;
+            esac
+            return 1
+          }
+          needed() { objdump -p "$1" | awk '$1=="NEEDED" {print $2}'; }
+          # reads all of ldconfig's output (an early exit would break the
+          # pipe, and pipefail would end the step)
+          syslib() { ldconfig -p | awk -v d="$1" '$1==d && /x86-64/ && !f {print $NF; f=1}'; }
+          declare -A host seen
+          for f in "$APPDIR/usr/bin/librepili" "$BUNDLE_LIB"/*.so; do
+            for dep in $(needed "$f"); do
+              [ "$dep" = libmpv.so.2 ] && continue
+              [ -e "$BUNDLE_LIB/$dep" ] && continue
+              host[$dep]=1
+              p="$(syslib "$dep")"
+              # libjvm.so (libdartjni, Android only) is not here either
+              [ -n "$p" ] || continue
+              while read -r name; do host[$name]=1; done < <(ldd "$p" | awk '$2=="=>" {print $1}')
+            done
+          done
+          queue=()
+          take() { cp -L "$2" "$LIBDIR/$1"; queue+=("$LIBDIR/$1"); }
+          seen[libmpv.so.2]=1
+          MPV="$(syslib libmpv.so.2)"
+          [ -n "$MPV" ] || { echo "::error::libmpv.so.2 not found on the build machine"; exit 1; }
+          take libmpv.so.2 "$MPV"
+          while [ ${#queue[@]} -gt 0 ]; do
+            f="${queue[0]}"
+            queue=("${queue[@]:1}")
+            map="$(ldd "$f")"
+            for dep in $(needed "$f"); do
+              [ -n "${seen[$dep]:-}" ] && continue
+              seen[$dep]=1
+              if excluded "$dep" || [ -n "${host[$dep]:-}" ]; then continue; fi
+              path="$(awk -v d="$dep" '$1==d && $2=="=>" {print $3}' <<<"$map")"
+              if [ -z "$path" ] || [ "$path" = not ]; then
+                echo "::error::$dep (needed by $(basename "$f")) not found on the build machine"
+                exit 1
+              fi
+              take "$dep" "$path"
+            done
+          done
+          printf "usr/lib：%s 个库\n" "$(ls "$LIBDIR" | wc -l)"
+          ls "$LIBDIR"
+
           printf "复制桌面文件和图标...\n"
           cp assets/linux/com.zxa24.librepili.desktop "$APPDIR/com.zxa24.librepili.desktop"
           cp assets/linux/com.zxa24.librepili.desktop "$APPDIR/usr/share/applications/com.zxa24.librepili.desktop"
@@ -232,6 +313,34 @@ jobs:
           ARCH=x86_64 ./appimagetool-x86_64.AppImage "$APPDIR" "LibrePili_linux_${{ env.version }}_amd64.AppImage"
 
           printf "完成: LibrePili_linux_%s_amd64.AppImage\n" "${{ env.version }}"
+        shell: bash
+
+      # this machine has libmpv installed, so the self-test cannot see a
+      # library missing from the AppImage: its libraries are checked again
+      # on a clean Debian 13 that has only what the host is expected to
+      # provide (GTK, GL, sound servers, the drivers' loaders) and no
+      # libmpv. A missing library or a too-new glibc symbol shows as
+      # "not found".
+      - name: Check AppImage libraries on a clean system
+        run: |
+          ./LibrePili_linux_${{ env.version }}_amd64.AppImage --appimage-extract >/dev/null
+          docker run --rm -v "$PWD/squashfs-root:/app:ro" debian:trixie bash -euo pipefail -c '
+            apt-get update -qq
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+              libgtk-3-0t64 libayatana-appindicator3-1 libgl1 libegl1 libgbm1 \
+              libasound2t64 libjack-jackd2-0 libpipewire-0.3-0t64 \
+              libva2 libva-drm2 libva-x11-2 libvdpau1 libvulkan1 \
+              libx11-xcb1 libxcb-dri3-0 libxcb-dri2-0 libusb-1.0-0 libgmp10 libfribidi0 >/dev/null
+            if ls /usr/lib/x86_64-linux-gnu/libmpv.so* >/dev/null 2>&1; then echo "libmpv is installed here"; exit 1; fi
+            bad=0
+            for f in /app/usr/lib/* /app/usr/bin/lib/libmedia_kit_video_plugin.so; do
+              out="$(LD_LIBRARY_PATH=/app/usr/lib:/app/usr/bin/lib ldd "$f" 2>&1 | grep "not found" || true)"
+              if [ -n "$out" ]; then echo "$f:"; echo "$out"; bad=1; fi
+            done
+            [ "$bad" = 0 ] && echo "all libraries found"
+            exit "$bad"
+          '
+          rm -rf squashfs-root
         shell: bash
 
       - name: Release
